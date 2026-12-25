@@ -7,6 +7,9 @@ on:
     paths:
       - '.github/workflows/build-amap-apk.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -136,6 +139,16 @@ jobs:
           name: stradaos-amap-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: 发布到 Release（可直接下载）
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete amap-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create amap-latest app/build/outputs/apk/debug/*.apk \
+            --title "StradaOS 高德地图版（自动构建）" \
+            --notes "高德地图 SDK 10.0.600 版 debug APK。包名 com.stradaos.launcher.debug，必须先在 AndroidManifest 里填高德 Key 才会出图。"
 
       - name: 上传编译日志（失败时用）
         if: failure()
