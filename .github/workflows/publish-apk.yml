@@ -1,0 +1,37 @@
+name: 发布高德 APK 到 Release
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/publish-apk.yml'
+  workflow_run:
+    workflows:
+      - "StradaOS 高德版打包"
+    types:
+      - completed
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取最近一次高德构建的产物并发布成 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          RUN=$(gh run list --repo "$REPO" --workflow "StradaOS 高德版打包" --limit 1 --json databaseId --jq '.[0].databaseId')
+          echo "build run id: $RUN"
+          mkdir -p out
+          gh run download "$RUN" --repo "$REPO" -n stradaos-amap-debug-apk -D out
+          ls -la out
+          gh release delete amap-latest --repo "$REPO" --yes --cleanup-tag || true
+          gh release create amap-latest out/*.apk --repo "$REPO" \
+            --title "StradaOS 高德地图版（自动构建）" \
+            --notes "高德地图 SDK 10.0.600 的 debug APK。包名 com.stradaos.launcher.debug；需要先在高德控制台用这个包名 + 构建日志里的 SHA1 申请 Key 并填进 AndroidManifest，地图才会出图。"
