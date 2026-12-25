@@ -1,0 +1,147 @@
+name: StradaOS 高德版打包
+
+# 手动触发，或本文件被推送时自动跑一次
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-amap-apk.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 固定调试签名（缓存，保证每次 SHA1 不变）
+        id: ks
+        uses: actions/cache@v4
+        with:
+          path: signing
+          key: stradaos-amap-keystore-v1
+
+      - name: 生成签名（首次）
+        run: |
+          mkdir -p signing
+          if [ ! -f signing/amap-debug.jks ]; then
+            keytool -genkeypair -v -keystore signing/amap-debug.jks -storetype JKS \
+              -storepass stradaos -keypass stradaos -alias stradaos \
+              -keyalg RSA -keysize 2048 -validity 10950 \
+              -dname "CN=StradaOS AMap, OU=amap, O=stradaos, L=Beijing, ST=Beijing, C=CN"
+          fi
+          SHA1=$(keytool -list -v -keystore signing/amap-debug.jks -storepass stradaos -alias stradaos | grep -i 'SHA1:' | head -1 | sed 's/.*SHA1: *//')
+          echo "SHA1=$SHA1" >> $GITHUB_OUTPUT
+          {
+            echo "### 这份 APK 的签名 SHA1（高德 Key 要用它）"
+            echo ""
+            echo '```'
+            echo "包名（debug 版）：com.stradaos.launcher.debug"
+            echo "SHA1：$SHA1"
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: 打补丁（高德依赖 / Key / 换地图实现 / 签名）
+        env:
+          AMAP_KEY: ${{ vars.AMAP_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, pathlib
+
+          key = os.environ.get('AMAP_KEY') or 'REPLACE_WITH_AMAP_KEY'
+          changed = []
+
+          # 1) app/build.gradle：加高德依赖 + 签名配置 + debug 用这个签名
+          p = pathlib.Path('app/build.gradle')
+          g = p.read_text()
+          if 'com.amap.api:3dmap' not in g:
+              anchor = 'dependencies {\n'
+              assert g.count(anchor) == 1, 'dependencies 锚点数量不对: %d' % g.count(anchor)
+              g = g.replace(anchor, anchor + "    implementation 'com.amap.api:3dmap:10.0.600'\n", 1)
+              changed.append('依赖')
+
+          if 'amap-debug.jks' not in g:
+              anchor = '    signingConfigs {\n'
+              assert g.count(anchor) == 1, 'signingConfigs 锚点数量不对'
+              block = (
+                  "        amap {\n"
+                  "            storeFile rootProject.file('signing/amap-debug.jks')\n"
+                  "            storePassword 'stradaos'\n"
+                  "            keyAlias 'stradaos'\n"
+                  "            keyPassword 'stradaos'\n"
+                  "            enableV1Signing true\n"
+                  "            enableV2Signing true\n"
+                  "        }\n"
+              )
+              g = g.replace(anchor, anchor + block, 1)
+              changed.append('签名配置')
+              anchor2 = "            applicationIdSuffix '.debug'\n"
+              assert g.count(anchor2) == 1, 'debug 块锚点数量不对'
+              g = g.replace(anchor2, anchor2 + '            signingConfig signingConfigs.amap\n', 1)
+              changed.append('debug 签名')
+          p.write_text(g)
+
+          # 2) AndroidManifest.xml：写高德 Key
+          p = pathlib.Path('app/src/main/AndroidManifest.xml')
+          m = p.read_text()
+          if 'com.amap.api.v2.apikey' not in m:
+              anchor = '</application>'
+              assert m.count(anchor) == 1
+              meta = ('        <meta-data android:name="com.amap.api.v2.apikey"\n'
+                      '            android:value="%s"/>\n' % key)
+              m = m.replace(anchor, meta + anchor, 1)
+              changed.append('高德 Key')
+          p.write_text(m)
+
+          # 3) Main.java：把首页地图换成高德实现（只动这一行）
+          p = pathlib.Path('app/src/main/java/com/stradaos/launcher/Main.java')
+          j = p.read_text()
+          old = 'liveMap = new LiveMapView(this, s, crT ? 0 : 20 * s);'
+          new = 'liveMap = new AmapMapView(this, s, crT ? 0 : 20 * s);'
+          assert j.count(old) == 1, 'Main.java 里地图实例化那一行没找到/不唯一'
+          if not j.count(new):
+              j = j.replace(old, new, 1)
+              changed.append('Main 换引擎')
+          p.write_text(j)
+
+          print('已打补丁:', ', '.join(changed) or '无（已打过）')
+          print('Key 是否为占位符:', key == 'REPLACE_WITH_AMAP_KEY')
+          PY
+
+      - name: 确认补丁生效
+        run: |
+          grep -n "com.amap.api:3dmap" app/build.gradle
+          grep -n "amap-debug.jks" app/build.gradle
+          grep -n "com.amap.api.v2.apikey" -A1 app/src/main/AndroidManifest.xml
+          grep -n "new AmapMapView" app/src/main/java/com/stradaos/launcher/Main.java
+
+      - name: 编译 debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: 收集产物
+        if: always()
+        run: |
+          ls -la app/build/outputs/apk/debug/ || true
+
+      - name: 上传 APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stradaos-amap-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: 上传编译日志（失败时用）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            app/build/outputs/logs/**
+            build/reports/**
