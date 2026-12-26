@@ -1,7 +1,9 @@
 package com.stradaos.launcher;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -10,6 +12,7 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.View;
@@ -53,6 +56,116 @@ public class LocalMusicActivity extends Activity {
     static int sIndex = -1;
     static boolean sScanning;
 
+    // ---------------------------------------------------------------- 首页播放器卡片同步
+    // 首页卡片（Main）里的歌名来自 NowPlaying：它一直在听各音乐 App 发的
+    // "com.android.music.metachanged" 广播（track / artist / playing / position / duration）。
+    // 我们自己的播放器也照这个格式发一份，于是换任何主题，卡片上都会自动变成正在放的歌名。
+    // 广播用的是 App 自己的进程上下文，Activity 关掉也照发（2 秒一次心跳）。
+
+    static Context sApp;
+    static final String META_ACTION = "com.android.music.metachanged";
+
+    static final Handler sH = new Handler(Looper.getMainLooper());
+    static final Runnable sBeat = new Runnable() {
+        @Override public void run() {
+            try { publishMeta(); } catch (Throwable ignored) { }
+            sH.postDelayed(this, 2000);
+        }
+    };
+
+    static void startBeat() {
+        sH.removeCallbacks(sBeat);
+        sH.post(sBeat);
+    }
+
+    static void stopBeat() {
+        sH.removeCallbacks(sBeat);
+    }
+
+    /** 把当前播放状态发出去，首页卡片据此显示歌名 / 播放图标。 */
+    static void publishMeta() {
+        Context ctx = sApp;
+        if (ctx == null) return;
+        Track t = (sIndex >= 0 && sIndex < sTracks.size()) ? sTracks.get(sIndex) : null;
+        if (t == null) return;
+        boolean playing = false;
+        int pos = 0, dur = 0;
+        try {
+            if (sPlayer != null) {
+                playing = sPlayer.isPlaying();
+                pos = sPlayer.getCurrentPosition();
+                dur = sPlayer.getDuration();
+            }
+        } catch (Throwable ignored) { }
+        try {
+            Intent i = new Intent(META_ACTION);
+            i.putExtra("track", t.title == null ? nameOf(t.path) : t.title);
+            i.putExtra("artist", t.artist == null ? "" : t.artist);
+            i.putExtra("playing", playing);
+            if (pos > 0) i.putExtra("position", pos);
+            if (dur > 0) i.putExtra("duration", dur);
+            ctx.sendBroadcast(i);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 车机方向盘 / 首页卡片上的播放键（MEDIA_BUTTON）→ 交给本播放器。 */
+    static void cmdPlayPause() {
+        if (sPlayer != null) {
+            try {
+                if (sPlayer.isPlaying()) sPlayer.pause(); else sPlayer.start();
+            } catch (Throwable ignored) { }
+            publishMeta();
+            return;
+        }
+        if (sTracks.isEmpty()) return;
+        int i = (sIndex >= 0 && sIndex < sTracks.size()) ? sIndex : 0;
+        startTrack(i);
+    }
+
+    static void cmdStep(int d) {
+        if (sTracks.isEmpty()) return;
+        int n = sTracks.size();
+        int i = sIndex < 0 ? 0 : ((sIndex + d) % n + n) % n;
+        startTrack(i);
+    }
+
+    /** 不依赖 Activity 的播放（首页卡片 / 按键触发时用）。 */
+    static void startTrack(int i) {
+        if (sApp == null || i < 0 || i >= sTracks.size()) return;
+        Track t = sTracks.get(i);
+        try {
+            if (sPlayer != null) {
+                try { sPlayer.stop(); } catch (Throwable ignored) { }
+                try { sPlayer.release(); } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) { }
+        sPlayer = null;
+        try {
+            MediaPlayer mp = new MediaPlayer();
+            mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
+            mp.setDataSource(t.path);
+            mp.prepare();
+            mp.start();
+            sPlayer = mp;
+            sIndex = i;
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override public void onCompletion(MediaPlayer m) { cmdStep(1); }
+            });
+            publishMeta();
+            startBeat();
+        } catch (Throwable e) {
+            stopBeat();
+        }
+    }
+
+    /** 让方向盘 / 蓝牙键的 MEDIA_BUTTON 发给本播放器（4.4 上必须用清单里注册的广播组件）。 */
+    static void grabMediaKeys() {
+        try {
+            AudioManager am = (AudioManager) sApp.getSystemService(Context.AUDIO_SERVICE);
+            am.registerMediaButtonEventReceiver(new ComponentName(sApp, MediaBtn.class));
+        } catch (Throwable ignored) { }
+    }
+
     static class Track {
         String path;
         String title;
@@ -89,6 +202,9 @@ public class LocalMusicActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        sApp = getApplicationContext() == null ? this : getApplicationContext();
+        startBeat();
+        grabMediaKeys();
         float d = getResources().getDisplayMetrics().density;
 
         FrameLayout root = new FrameLayout(this);
@@ -368,7 +484,7 @@ public class LocalMusicActivity extends Activity {
             sPlayer = mp;
             sIndex = i;
             mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                @Override public void onCompletion(MediaPlayer m) { step(1); }
+                @Override public void onCompletion(MediaPlayer m) { cmdStep(1); }
             });
             mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override public boolean onError(MediaPlayer m, int w, int e) {
@@ -377,6 +493,9 @@ public class LocalMusicActivity extends Activity {
                     return true;
                 }
             });
+            grabMediaKeys();
+            startBeat();
+            publishMeta();
             syncUi();
         } catch (Throwable e) {
             Toast.makeText(this, "打开失败：" + nameOf(t.path) + "\n" + e, Toast.LENGTH_LONG).show();
@@ -397,6 +516,7 @@ public class LocalMusicActivity extends Activity {
         try {
             if (sPlayer.isPlaying()) sPlayer.pause(); else sPlayer.start();
         } catch (Throwable t) { t.printStackTrace(); }
+        publishMeta();
         syncUi();
     }
 
