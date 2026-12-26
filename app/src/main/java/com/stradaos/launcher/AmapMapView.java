@@ -332,31 +332,31 @@ public class AmapMapView extends LiveMapView {
         sOwner = this;
         hideFakeMap();
         ensureMap(getContext());
-        postHost();
+        // v14：回到 v1 的时机——挂上窗口的同一帧、同步 addView。
+        // v12 的 map.txt 证明：改成 post 之后再挂，SurfaceHolder 12 秒一直是 valid=false（表面根本没建起来），
+        // 所以底图 "已出图" 却一个像素都上不了屏。
+        tryHostNow("挂上窗口的同一帧");
+        startHeal();
     }
 
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
         super.onLayout(changed, l, t, r, b);
         sLongTarget = this;
-        postHost();
+        if (sMap != null && sMap.getParent() == null) tryHostNow("onLayout 补挂");
     }
 
     @Override
     protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        postHost();
+        if (visibility == View.VISIBLE) tryHostNow("变为可见");
     }
 
-    private void postHost() {
-        if (sHosting) return;
-        sHosting = true;
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
-            @Override public void run() {
-                sHosting = false;
-                try { hostMap(); } catch (Throwable t) { note(getContext(), "hostMap 异常 " + trace(t)); }
-            }
-        });
+    private void tryHostNow(String why) {
+        if (sMap == null) return;
+        if (sFallbackTop) hostAtRoot();
+        else hostInCard(why);
+        refreshDiag();
     }
 
     /** 主题里那张假的装饰地图（灰路 + 红路线）挡住真地图，直接设成不可见。 */
@@ -404,15 +404,6 @@ public class AmapMapView extends LiveMapView {
             if (top instanceof ViewGroup) return (ViewGroup) top;
         } catch (Throwable t) { t.printStackTrace(); }
         return null;
-    }
-
-    /** v11：首选挂进地图卡（v1 的先后顺序），8 秒不出图再改走 root 顶层强制置顶。 */
-    private void hostMap() {
-        if (sMap == null) return;
-        if (sFallbackTop) hostAtRoot();
-        else hostInCard();
-        armFallback();
-        refreshDiag();
     }
 
     /** 把「地图卡」的层级原样写进 map.txt：谁在地图上面、谁挡着，一眼就能看出来。 */
@@ -517,11 +508,9 @@ public class AmapMapView extends LiveMapView {
         } catch (Throwable t) { t.printStackTrace(); }
     }
 
-    /** A：挂进地图卡，紧跟在透明占位控件后面（= v1 能出图的先后顺序：盖住卡底、被装饰盖住）。 */
-    private void hostInCard() {
+    /** A：挂进地图卡，紧跟在透明占位控件后面（= v1 能出图的写法：同一个父容器、同一套 LayoutParams、同一帧）。 */
+    private void hostInCard(String why) {
         View map = sMap;
-        int w = getWidth(), h = getHeight();
-        if (w <= 0 || h <= 0) return;
         ViewParent p = getParent();
         if (!(p instanceof ViewGroup)) return;
         ViewGroup card = (ViewGroup) p;
@@ -533,24 +522,27 @@ public class AmapMapView extends LiveMapView {
             int idx = card.indexOfChild(this);
             if (idx < 0) idx = card.getChildCount() - 1;
             idx = Math.max(0, Math.min(idx + 1, card.getChildCount()));
+            // 照抄本类的 LayoutParams（v1 就是这么干的：地图和占位控件尺寸完全一致，不用等布局）
+            ViewGroup.LayoutParams lp = getLayoutParams();
+            if (lp == null) lp = new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            ViewGroup.LayoutParams use = new FrameLayout.LayoutParams(lp.width, lp.height);
+            if (lp instanceof ViewGroup.MarginLayoutParams && use instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams m = (ViewGroup.MarginLayoutParams) lp;
+                ((ViewGroup.MarginLayoutParams) use).setMargins(
+                        m.leftMargin, m.topMargin, m.rightMargin, m.bottomMargin);
+            }
             try {
-                // 只传 index，让父容器自己生成默认 LayoutParams（FrameLayout 默认就是 MATCH_PARENT）
-                card.addView(map, idx);
+                card.addView(map, idx, use);
                 sInCard = true;
-                note(getContext(), "地图挂进地图卡（v1 顺序），index=" + idx);
+                note(getContext(), "地图挂进地图卡（" + why + "），index=" + idx);
                 dumpTree(this);
-                pollSurface(1);
-                final AmapMapView self = this;
-                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                    @Override public void run() { dumpTree(self); }
-                }, 2500);
             } catch (Throwable t) {
                 note(getContext(), "挂进地图卡失败 " + trace(t));
                 return;
             }
         }
         map.setVisibility(View.VISIBLE);
-        armFallback();
         resumeMapOnce();
         placeDiag();
     }
@@ -625,20 +617,97 @@ public class AmapMapView extends LiveMapView {
         } catch (Throwable t) { t.printStackTrace(); }
     }
 
-    /** 8 秒还没出图 → 自动改走 B 方案，不用再等下一版。 */
-    private void armFallback() {
-        if (sFallbackArmed || sLoaded) return;
-        sFallbackArmed = true;
+    // ---------------------------------------------------------------- 自救：Surface 一直建不起来就反复重挂
+
+    private static boolean sHealArmed;
+    private static int sHeals;
+
+    private static void startHeal() {
+        if (sHealArmed) return;
+        sHealArmed = true;
+        scheduleHeal(1500);
+    }
+
+    private static void scheduleHeal(long delay) {
         try {
             new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override public void run() {
-                    if (sLoaded || sFallbackTop || sMap == null) return;
-                    sFallbackTop = true;
-                    note(getContext(), "8 秒没出图，改挂 root 顶层置顶重试");
-                    try { hostAtRoot(); } catch (Throwable t) { note(getContext(), "改挂异常 " + trace(t)); }
-                }
-            }, 8000);
+                @Override public void run() { healOnce(); }
+            }, delay);
         } catch (Throwable t) { t.printStackTrace(); }
+    }
+
+    private static boolean surfaceOk() {
+        try {
+            if (sMap instanceof SurfaceView) {
+                SurfaceHolder h = ((SurfaceView) sMap).getHolder();
+                return h != null && h.getSurface() != null && h.getSurface().isValid();
+            }
+            return sMap != null;
+        } catch (Throwable t) { return false; }
+    }
+
+    /** 每轮自查：表面没建起来就换一种挂法重来（摘下来再挂回去会让窗口重新 surfaceCreated）。 */
+    private static void healOnce() {
+        if (sMap == null) { scheduleHeal(1500); return; }
+        boolean ok = surfaceOk();
+        diag(sCtx, "自检 " + sHeals + "：surface=" + ok + " " + stateOf());
+        if (ok) return;
+        sHeals++;
+        if (sHeals == 1) {
+            remount("第 1 次重挂：摘下再挂回原位");
+            scheduleHeal(2000);
+        } else if (sHeals == 2) {
+            try { if (sMap instanceof SurfaceView) ((SurfaceView) sMap).setZOrderMediaOverlay(false); } catch (Throwable ignored) { }
+            try { if (sMap instanceof SurfaceView) ((SurfaceView) sMap).setZOrderOnTop(false); } catch (Throwable ignored) { }
+            remount("第 2 次重挂：显式普通层");
+            scheduleHeal(2500);
+        } else if (sHeals == 3) {
+            try { if (sMap instanceof SurfaceView) ((SurfaceView) sMap).setZOrderOnTop(true); } catch (Throwable ignored) { }
+            sForcedTop = true;
+            remount("第 3 次重挂：强制置顶");
+            scheduleHeal(3000);
+        } else if (sHeals == 4) {
+            sFallbackTop = true;
+            AmapMapView o = sOwner;
+            if (o != null) {
+                try { o.hostAtRoot(); } catch (Throwable t) { diag(sCtx, "改挂 root 异常 " + trace(t)); }
+            }
+            scheduleHeal(3000);
+        } else {
+            diag(sCtx, "重挂 4 次后表面仍未建立");
+        }
+    }
+
+    private static void remount(String why) {
+        final View map = sMap;
+        if (map == null) return;
+        ViewParent p = map.getParent();
+        if (!(p instanceof ViewGroup)) { diag(sCtx, why + "：地图没有父容器，跳过"); return; }
+        ViewGroup g = (ViewGroup) p;
+        int idx = g.indexOfChild(map);
+        try { g.removeView(map); } catch (Throwable t) { t.printStackTrace(); }
+        try {
+            g.addView(map, Math.max(0, Math.min(idx, g.getChildCount())));
+            sResumed = false;
+            doResume(why);
+            diag(sCtx, why + " 完成 index=" + idx);
+            dumpTree(sOwner);
+        } catch (Throwable t) {
+            diag(sCtx, why + " 异常 " + trace(t));
+        }
+    }
+
+    private static String stateOf() {
+        try {
+            View m = sMap;
+            AmapMapView o = sOwner;
+            return "地图 vis=" + m.getVisibility() + " " + m.getWidth() + "x" + m.getHeight()
+                    + " 挂着=" + (m.getParent() != null) + " shown=" + m.isShown()
+                    + " 窗口vis=" + m.getWindowVisibility() + " token=" + (m.getWindowToken() != null)
+                    + " | 本体 shown=" + (o != null && o.isShown())
+                    + " 窗口vis=" + (o == null ? -2 : o.getWindowVisibility())
+                    + " 置顶=" + sForcedTop;
+        } catch (Throwable t) { return "stateOf 异常"; }
     }
 
     /** 和 v1 一样：挂上去之后要 onResume 才开始出帧。现在挂上就立刻做一次，600ms 再补一次。 */
