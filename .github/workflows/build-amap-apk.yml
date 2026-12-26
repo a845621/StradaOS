@@ -109,6 +109,14 @@ jobs:
           if not j.count(new):
               j = j.replace(old, new, 1)
               changed.append('Main 换引擎')
+
+          # 3b) Main.java：高级主题全部免费（premiumUnlocked 不再看捐赠/试用/授权）
+          old2 = 'return Prem.known(id) && (Prem.free(id)'
+          new2 = 'return Prem.known(id) || (Prem.free(id)'
+          assert j.count(old2) == 1, 'Main.java 里 premiumUnlocked 那一行没找到/不唯一'
+          if not j.count(new2):
+              j = j.replace(old2, new2, 1)
+              changed.append('主题全免费')
           p.write_text(j)
 
           print('已打补丁:', ', '.join(changed) or '无（已打过）')
@@ -121,6 +129,7 @@ jobs:
           grep -n "amap-debug.jks" app/build.gradle
           grep -n "com.amap.api.v2.apikey" -A1 app/src/main/AndroidManifest.xml
           grep -n "new AmapMapView" app/src/main/java/com/stradaos/launcher/Main.java
+          grep -n "return Prem.known(id) || (Prem.free(id)" app/src/main/java/com/stradaos/launcher/Main.java
 
       - name: 编译 debug APK
         run: |
