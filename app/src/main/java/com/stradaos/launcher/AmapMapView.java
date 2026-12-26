@@ -47,6 +47,11 @@ public class AmapMapView extends LiveMapView {
 
     private static boolean crashHooked;   // 整个进程只装一次
 
+    // v7：全进程只保留一个高德 MapView，重建界面时"搬"过去复用，永不 remove+destroy。
+    // Android 4.4 上 SurfaceView 一旦销毁，下一帧 onPreDraw 会在 SurfaceView.updateWindow 里 NPE。
+    private static MapView sMv;
+    private static AMap sAmap;
+
     private MapView mv;
     private AMap amap;
 
@@ -108,6 +113,22 @@ public class AmapMapView extends LiveMapView {
 
     private void ensureMap(Context c) {
         if (mv != null) return;
+        if (sMv != null) {
+            // 复用上一次的实例：不 new、不 onCreate、不 destroy，SurfaceView 生命周期连续
+            mv = sMv;
+            amap = sAmap;
+            try { if (amap != null) amap.clear(); } catch (Throwable ignored) { }
+            car = null;
+            pin = null;
+            routeEdge = null;
+            routeIn = null;
+            altLines.clear();
+            trafficOn = false;
+            nightApplied = false;
+            fix = false;
+            bindListeners();                 // 长按回调必须绑到"当前"实例上
+            return;
+        }
         try {
             AmapSupport.init(c);                 // 隐私合规 + Key，必须在 new MapView 之前
             mv = new MapView(c);
@@ -119,18 +140,10 @@ public class AmapMapView extends LiveMapView {
                 amap.getUiSettings().setMyLocationButtonEnabled(false);
                 amap.getUiSettings().setRotateGesturesEnabled(false);
                 amap.getUiSettings().setTiltGesturesEnabled(false);
-                amap.setOnMapLongClickListener(new AMap.OnMapLongClickListener() {
-                    @Override public void onMapLongClick(LatLng p) {
-                        try {
-                            Point s = amap.getProjection().toScreenLocation(p);
-                            if (s != null) { pressXv = s.x; pressYv = s.y; }
-                        } catch (Throwable ignored) { }
-                        pressLa = p.latitude;
-                        pressLo = p.longitude;
-                        performLongClick();
-                    }
-                });
             }
+            sMv = mv;                        // 记成进程级单例，重建界面时复用
+            sAmap = amap;
+            bindListeners();
         } catch (Throwable t) {
             t.printStackTrace();
             mv = null;
@@ -138,12 +151,30 @@ public class AmapMapView extends LiveMapView {
         }
     }
 
+    /** 长按回调：每次复用/新建都要重绑，否则回调还挂在被回收的旧实例上。 */
+    private void bindListeners() {
+        if (amap == null) return;
+        try {
+            amap.setOnMapLongClickListener(new AMap.OnMapLongClickListener() {
+                @Override public void onMapLongClick(LatLng p) {
+                    try {
+                        Point s = amap.getProjection().toScreenLocation(p);
+                        if (s != null) { pressXv = s.x; pressYv = s.y; }
+                    } catch (Throwable ignored) { }
+                    pressLa = p.latitude;
+                    pressLo = p.longitude;
+                    performLongClick();
+                }
+            });
+        } catch (Throwable t) { t.printStackTrace(); }
+    }
+
     private boolean nightNow() {
         int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         return h >= 19 || h < 7;
     }
 
-    // ---------------------------------------------------------------- 挂载 / 卸载（保持 v1 的写法）
+    // ---------------------------------------------------------------- 挂载 / 卸载
 
     @Override
     protected void onAttachedToWindow() {
@@ -151,23 +182,32 @@ public class AmapMapView extends LiveMapView {
         released = false;
         ensureMap(getContext());
         ViewParent p = getParent();
-        if (mv == null || !(p instanceof ViewGroup) || mv.getParent() != null) return;
+        if (mv == null || !(p instanceof ViewGroup)) return;
         ViewGroup vg = (ViewGroup) p;
-        ViewGroup.LayoutParams lp = getLayoutParams();
-        if (lp == null) lp = new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        vg.addView(mv, vg.indexOfChild(this) + 1, lp);
+        if (mv.getParent() != null) {                 // v7：还挂在旧布局上就搬过来，不销毁
+            try {
+                ViewParent old = mv.getParent();
+                if (old instanceof ViewGroup) ((ViewGroup) old).removeView(mv);
+            } catch (Throwable t) { t.printStackTrace(); }
+        }
+        if (mv.getParent() == null) {
+            ViewGroup.LayoutParams lp = getLayoutParams();
+            if (lp == null) lp = new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            try {
+                vg.addView(mv, vg.indexOfChild(this) + 1, lp);
+            } catch (Throwable t) { t.printStackTrace(); }
+        }
         mv.setVisibility(getVisibility());
-        mv.onResume();
+        try { mv.onResume(); } catch (Throwable t) { t.printStackTrace(); }
     }
 
     /**
-     * v6 关键修复：主界面 rebuild（选语言、改主题都会走 Main.build0）时会 root.removeAllViews()，
-     * 而高德 MapView 是本类的兄弟视图；如果在本类 onDetachedFromWindow 里同步 removeView，
-     * 就会在父布局的拆解循环里改动 children 数组 —— Android 4.4（车机是 API 17）上直接
-     * NullPointerException 崩在 ViewGroup.dispatchDetachedFromWindow。
-     * 所以：先把地图视图从父布局摘掉（此时层级还完整，摘除是安全的），再交给系统拆整棵树。
-     * Main.build0 里会在 removeAllViews() 之前调用本方法。
+     * 重建界面（选语言、换主题都会走 Main.build0 → root.removeAllViews）之前的预处理。
+     *
+     * v6 在这里 removeView + onDestroy，结果 Android 4.4 下一帧的 onPreDraw 崩在
+     * SurfaceView.updateWindow（surface 已销毁）。v7 改成：只把地图视图从父布局"摘下来"，
+     * 不销毁、不 onDestroy，实例留在 sMv 里，等新界面 onAttachedToWindow 时再挂回去。
      */
     public void detachMapNow() {
         released = true;
@@ -182,21 +222,18 @@ public class AmapMapView extends LiveMapView {
         trafficOn = false;
         nightApplied = false;
         if (mvLocal == null) return;
+        try { mvLocal.onPause(); } catch (Throwable t) { t.printStackTrace(); }
         try {
             ViewParent p = mvLocal.getParent();
             if (p instanceof ViewGroup) ((ViewGroup) p).removeView(mvLocal);
         } catch (Throwable t) { t.printStackTrace(); }
-        try { mvLocal.onPause(); } catch (Throwable t) { t.printStackTrace(); }
-        try { mvLocal.onDestroy(); } catch (Throwable t) { t.printStackTrace(); }
+        // 注意：不调用 onDestroy()，sMv/sAmap 继续持有实例，供下次复用
     }
 
     @Override
     protected void onDetachedFromWindow() {
         released = true;
-        // 不在父布局拆解循环里同步改兄弟节点：只 disarm 引用，真正的 remove/destroy 交给
-        // detachMapNow()（Main.build0 提前调用）或本方法末尾 post 到主线程执行。
         final MapView mvLocal = mv;
-        final ViewParent pLocal = (mvLocal == null) ? null : mvLocal.getParent();
         mv = null;
         amap = null;
         car = null;
@@ -207,11 +244,12 @@ public class AmapMapView extends LiveMapView {
         if (mvLocal == null) return;
         new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
             @Override public void run() {
-                try {
-                    if (pLocal instanceof ViewGroup) ((ViewGroup) pLocal).removeView(mvLocal);
-                } catch (Throwable t) { t.printStackTrace(); }
                 try { mvLocal.onPause(); } catch (Throwable t) { t.printStackTrace(); }
-                try { mvLocal.onDestroy(); } catch (Throwable t) { t.printStackTrace(); }
+                try {
+                    ViewParent p = mvLocal.getParent();
+                    if (p instanceof ViewGroup) ((ViewGroup) p).removeView(mvLocal);
+                } catch (Throwable t) { t.printStackTrace(); }
+                // 不 onDestroy：实例由 sMv 持有，下一帧/下次重建继续用
             }
         });
     }
