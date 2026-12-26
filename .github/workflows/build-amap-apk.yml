@@ -113,6 +113,20 @@ jobs:
               pathlib.Path('app/src/main/AndroidManifest.xml').write_text(m2)
               changed.append('本地音乐 Activity')
 
+          # 4b) AndroidManifest.xml：注册媒体键接收器（方向盘 / 卡片上的播放键转给本地音乐）
+          m3 = pathlib.Path('app/src/main/AndroidManifest.xml').read_text()
+          if 'com.stradaos.launcher.MediaBtn' not in m3:
+              anchor_r = '</application>'
+              assert m3.count(anchor_r) == 1, 'manifest 的 </application> 不唯一'
+              rcv = ('        <receiver android:name="com.stradaos.launcher.MediaBtn">\n'
+                     '            <intent-filter>\n'
+                     '                <action android:name="android.intent.action.MEDIA_BUTTON"/>\n'
+                     '            </intent-filter>\n'
+                     '        </receiver>\n')
+              m3 = m3.replace(anchor_r, rcv + anchor_r, 1)
+              pathlib.Path('app/src/main/AndroidManifest.xml').write_text(m3)
+              changed.append('媒体键接收器')
+
           # 3) Main.java：把首页地图换成高德实现（只动这一行）
           p = pathlib.Path('app/src/main/java/com/stradaos/launcher/Main.java')
           j = p.read_text()
@@ -131,19 +145,23 @@ jobs:
               j = j.replace(old2, new2, 1)
               changed.append('主题全免费')
 
-          # 3c) Main.java：rebuild 前先把高德 MapView 从布局里摘掉
-          #     车机是 Android 4.4(API 17)，root.removeAllViews() 期间改动兄弟节点会 NPE
+          # 3c) Main.java：重建界面前清空 root，但保住高德地图控件（它挂在 root 上，永不重建）
+          #     v10：地图控件不摘、不销毁，4.4 上「SurfaceView 摘下来再挂回去就丢渲染目标」的坑就绕开了
           old3 = '        root.removeAllViews();'
           new3 = (
-              '        try { if (liveMap instanceof AmapMapView) ((AmapMapView) liveMap).detachMapNow(); }'
-              ' catch (Throwable __t) { __t.printStackTrace(); }\n'
-              '        try { root.removeAllViews(); }'
-              ' catch (Throwable __t2) { __t2.printStackTrace(); }'
+              '        try {\n'
+              '            for (int __i = root.getChildCount() - 1; __i >= 0; __i--) {\n'
+              '                View __ch = root.getChildAt(__i);\n'
+              '                if (__ch != null && ("strada-amap".equals(__ch.getTag())\n'
+              '                        || "strada-amap-diag".equals(__ch.getTag()))) continue;\n'
+              '                root.removeViewAt(__i);\n'
+              '            }\n'
+              '        } catch (Throwable __t3) { __t3.printStackTrace(); }\n'
           )
           assert j.count(old3) == 1, 'Main.java 里 root.removeAllViews 锚点没找到/不唯一'
-          if not j.count('detachMapNow()'):
+          if not j.count('strada-amap'):
               j = j.replace(old3, new3, 1)
-              changed.append('rebuild 前摘地图')
+              changed.append('重建时保住地图控件')
 
           # 3d) Main.java：点播放器卡片时优先打开内置「本地音乐」播放器
           #     （位置放在 Bluetooth / Android Auto 之后，所以蓝牙音乐、车机互联仍然优先）
@@ -168,11 +186,14 @@ jobs:
           grep -n "com.amap.api.v2.apikey" -A1 app/src/main/AndroidManifest.xml
           grep -n "new AmapMapView" app/src/main/java/com/stradaos/launcher/Main.java
           grep -n "return Prem.known(id) || (Prem.free(id)" app/src/main/java/com/stradaos/launcher/Main.java
-          grep -n "detachMapNow()" app/src/main/java/com/stradaos/launcher/Main.java
-          grep -n "public void detachMapNow" app/src/main/java/com/stradaos/launcher/AmapMapView.java
+          grep -n "strada-amap" app/src/main/java/com/stradaos/launcher/Main.java
+          grep -n "removeAllViews" app/src/main/java/com/stradaos/launcher/Main.java
+          grep -n "TAG_MAP" app/src/main/java/com/stradaos/launcher/AmapMapView.java
           grep -n "LocalMusicActivity" app/src/main/AndroidManifest.xml
+          grep -n "MediaBtn" app/src/main/AndroidManifest.xml
           grep -n "LocalMusicActivity.class" app/src/main/java/com/stradaos/launcher/Main.java
-          ls -l app/src/main/java/com/stradaos/launcher/LocalMusicActivity.java
+          grep -n "META_ACTION" app/src/main/java/com/stradaos/launcher/LocalMusicActivity.java
+          ls -l app/src/main/java/com/stradaos/launcher/LocalMusicActivity.java app/src/main/java/com/stradaos/launcher/MediaBtn.java
 
       - name: 编译 debug APK
         run: |
