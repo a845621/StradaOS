@@ -78,6 +78,11 @@ public class LocalMusicActivity extends Activity {
     static Context sApp;
     static final String META_ACTION = "com.android.music.metachanged";
 
+    // 歌词上首页卡片：v15 起，歌词开着的时候把「当前这一句」当作 artist 发出去，
+    // 首页那张播放卡片的副行就直接显示歌词（关掉就恢复显示歌手）。静态，退回首页也还生效。
+    static boolean sLrcOn;
+    static String sCurLine;
+
     static final Handler sH = new Handler(Looper.getMainLooper());
     static final Runnable sBeat = new Runnable() {
         @Override public void run() {
@@ -113,7 +118,10 @@ public class LocalMusicActivity extends Activity {
         try {
             Intent i = new Intent(META_ACTION);
             i.putExtra("track", t.title == null ? nameOf(t.path) : t.title);
-            i.putExtra("artist", t.artist == null ? "" : t.artist);
+            String ar = t.artist == null ? "" : t.artist;
+            // 歌词开着且有当前句 → 副行显示歌词；没有当前句就退回歌手，不会出现空行
+            if (sLrcOn && sCurLine != null && sCurLine.length() > 0) ar = sCurLine;
+            i.putExtra("artist", ar);
             i.putExtra("playing", playing);
             if (pos > 0) i.putExtra("position", pos);
             if (dur > 0) i.putExtra("duration", dur);
@@ -240,6 +248,7 @@ public class LocalMusicActivity extends Activity {
         sApp = getApplicationContext() == null ? this : getApplicationContext();
         prefs = getSharedPreferences("local_music", MODE_PRIVATE);
         lrcOn = prefs.getBoolean("lrc_on", false);
+        sLrcOn = lrcOn;      // 歌词开关跟着一起复位，首页卡片才知道要不要显示歌词
         startBeat();
         grabMediaKeys();
         float d = getResources().getDisplayMetrics().density;
@@ -429,8 +438,12 @@ public class LocalMusicActivity extends Activity {
 
     private void setLrc(boolean on) {
         lrcOn = on;
+        sLrcOn = on;
+        if (!on) sCurLine = null;
         try { prefs.edit().putBoolean("lrc_on", on).apply(); } catch (Throwable ignored) { }
         applyLrcUi();
+        // 立刻把卡片刷一次，不用等 2 秒心跳
+        try { publishMeta(); } catch (Throwable ignored) { }
     }
 
     private void applyLrcUi() {
@@ -665,6 +678,8 @@ public class LocalMusicActivity extends Activity {
             ((TextView) lrcBox.getChildAt(lrcCur)).setTextColor(0xFF8A93A0);
         }
         lrcCur = idx;
+        // 首页卡片的副行就靠这一句（publishMeta 里当 artist 发出去）
+        sCurLine = (idx >= 0 && idx < lrcLines.size()) ? lrcLines.get(idx).s : null;
         if (idx >= 0 && idx < lrcBox.getChildCount()) {
             TextView tv = (TextView) lrcBox.getChildAt(idx);
             tv.setTextColor(0xFFFF6A3D);

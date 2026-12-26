@@ -491,6 +491,10 @@ public class AmapMapView extends LiveMapView {
         sFallbackTop = false;
         sFallbackArmed = false;
         sInCard = false;
+        sHealArmed = false;      // 新地图要重新开始自查 / 兜底计时
+        sHeals = 0;
+        sZMode = -1;             // 合成方式也要在新地图上重新套一次
+        sZEscalated = false;
         sLast = "界面重建，旧地图作废";
         diag(c, sLast);
         if (old == null) return;
@@ -545,6 +549,9 @@ public class AmapMapView extends LiveMapView {
         map.setVisibility(View.VISIBLE);
         resumeMapOnce();
         placeDiag();
+        // v15：挂好之后立刻把"让表面站在窗口上面"这套合成方式套上去（只在第一次挂载时套，
+        // 千万不能在每次 onLayout 都套一遍——套一次要重挂一次，会自己把自己转成死循环）
+        if (sZMode < 0) applyZ(1, "v15 首次挂载后");
     }
 
     /** B：兜底——挂到 root 最上层 + 强制置顶，任何层级遮挡都盖不住它。 */
@@ -622,10 +629,70 @@ public class AmapMapView extends LiveMapView {
     private static boolean sHealArmed;
     private static int sHeals;
 
+    // v15：合成方式开关。v14 的 map.txt 已经证明 surface=true、地图 692x466、shown=true、token=true，
+    // 也就是"表面建起来了、瓦片也加载完了"，可屏幕上还是窗口内容（玻璃卡底）——那就不是表面没建，
+    // 而是**窗口没在它上面打洞**（SurfaceView 默认在窗口下面，靠窗口透明区露出来）。
+    // 所以这一版不再赌打洞：直接让表面待在窗口**上面**，并把它内缩，别盖住搜索框 / 缩放键 / 导航提示。
+    //   1 = setZOrderMediaOverlay(true) + 内缩（默认）
+    //   2 = setZOrderOnTop(true) + 满卡（兜底，最硬的一种）
+    //   0 = 普通层 + 满卡（= v14 的行为，留着对照）
+    // 屏幕左上角那几行诊断小字可以点，点一下换下一种，换完写进 map.txt。
+    private static int sZMode = -1;
+    private static boolean sZEscalated;
+
     private static void startHeal() {
         if (sHealArmed) return;
         sHealArmed = true;
         scheduleHeal(1500);
+        // v15：12 秒还没有任何变化，就直接上最硬的一种合成方式（置顶 + 满卡），
+        // 屏幕上那 4 行诊断小字会写明当时是哪一种。
+        try {
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (sZEscalated || sMap == null) return;
+                    sZEscalated = true;
+                    if (sZMode == 1) applyZ(2, "12 秒兜底：置顶+满卡");
+                    else diag(sCtx, "12 秒兜底：当前合成方式=" + sZMode + "，不再改动");
+                }
+            }, 12000);
+        } catch (Throwable t) { t.printStackTrace(); }
+    }
+
+    /**
+     * v15 的核心：把「表面站在窗口上面」的合成方式套上去。
+     *   1 = setZOrderMediaOverlay(true) + 内缩（表面盖在窗口之上，但只在卡片里，不动系统 UI）
+     *   2 = setZOrderOnTop(true) + 满卡（表面在最上层，最硬）
+     *   0 = 普通层 + 满卡（v14 的行为，留作对照）
+     */
+    private static void applyZ(int mode, String why) {
+        View map = sMap;
+        if (map == null) return;
+        sZMode = mode;
+        try {
+            if (map instanceof SurfaceView) {
+                SurfaceView sv = (SurfaceView) map;
+                sv.setZOrderMediaOverlay(mode == 1);
+                sv.setZOrderOnTop(mode == 2);
+            }
+        } catch (Throwable t) { diag(sCtx, "设合成方式异常 " + trace(t)); }
+        sForcedTop = mode == 1 || mode == 2;
+        // 内缩：给搜索框（上）、缩放键（右）、导航提示（下）让出位置，否则表面会盖住它们
+        try {
+            AmapMapView o = sOwner;
+            float dp = (o == null || o.getResources() == null) ? 1f : o.getResources().getDisplayMetrics().density;
+            ViewGroup.LayoutParams p = map.getLayoutParams();
+            FrameLayout.LayoutParams flp = (p instanceof FrameLayout.LayoutParams)
+                    ? (FrameLayout.LayoutParams) p
+                    : new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            flp.setMargins(0, mode == 1 ? (int) (54 * dp) : 0,
+                    mode == 1 ? (int) (70 * dp) : 0, mode == 1 ? (int) (46 * dp) : 0);
+            map.setLayoutParams(flp);
+        } catch (Throwable t) { diag(sCtx, "设内缩异常 " + trace(t)); }
+        diag(sCtx, "合成方式=" + mode + "（" + why + "）："
+                + (mode == 1 ? "媒体层+内缩" : mode == 2 ? "置顶+满卡" : "普通层+满卡") + " " + stateOf());
+        remount("换合成方式 " + mode);
+        sLast = "合成 " + mode;
+        refreshDiag();
     }
 
     private static void scheduleHeal(long delay) {
@@ -739,10 +806,17 @@ public class AmapMapView extends LiveMapView {
             if (sDiagTv == null) {
                 TextView tv = new TextView(root.getContext());
                 tv.setTag(TAG_DIAG);
-                tv.setTextSize(9f);
+                tv.setTextSize(11f);
                 tv.setTextColor(0xFFFFFFFF);
-                tv.setBackgroundColor(0xB3000000);
+                tv.setBackgroundColor(0xCC000000);
                 tv.setPadding(6, 4, 6, 4);
+                // 点一下换一种合成方式（1→2→0→1），换完写进 map.txt，屏幕上也会跟着变
+                tv.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        int next = sZMode == 1 ? 2 : (sZMode == 2 ? 0 : 1);
+                        applyZ(next, "手动点击切换");
+                    }
+                });
                 sDiagTv = tv;
             }
             if (sDiagTv.getParent() != root) {
@@ -763,8 +837,9 @@ public class AmapMapView extends LiveMapView {
         final String txt = "高德 " + (sTexture ? "Texture" : "Surface")
                 + (sBuilt ? "" : " 未建") + (sLoaded ? " 已出图" : " 未出图")
                 + (sMap == null ? "" : (" " + sMap.getWidth() + "x" + sMap.getHeight()))
+                + "\n合成：" + sZMode + (sZMode == 1 ? " 媒体层+内缩" : sZMode == 2 ? " 置顶+满卡" : sZMode == 0 ? " 普通层+满卡" : " 未设")
+                + "（点这里换下一种）"
                 + "\n方案：" + (sFallbackTop ? "root 顶层" : "地图卡内")
-                + (sForcedTop ? "+强制置顶" : "")
                 + " · 挂载：" + (sMap != null && sMap.getParent() != null ? "是" : "否")
                 + " · " + (sResumed ? "已开始" : "未开始")
                 + "\n最后：" + (sLast == null ? "" : sLast);
@@ -783,7 +858,7 @@ public class AmapMapView extends LiveMapView {
                 @Override public void run() {
                     try { tv.setVisibility(View.GONE); } catch (Throwable ignored) { }
                 }
-            }, 30000);
+            }, 600000);   // v15：这次实验版留 10 分钟，方便在车机上点它换合成方式
         } catch (Throwable ignored) { }
     }
 
