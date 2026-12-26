@@ -7,6 +7,7 @@ import android.graphics.Point;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
@@ -56,6 +57,19 @@ import java.util.List;
  *      它原来盖在真地图下面/上面，是黑底的一部分。
  *   5. 屏幕上多一块 4 行诊断小字（底图是否出图、控件尺寸、最后一次异常），拍张照就能定位问题；
  *      底图真出图后它自己消失。同一份内容仍然写 map.txt。
+ *
+ * v11（车机实测 v10 仍然黑底、诊断小字正常显示后改）—— 找到了 v10 真正的错处：**画得太早**。
+ *   SurfaceView 只有在自己那一笔「画」之后才是可见的那一层；画在它前面的东西（root 的背景色、
+ *   地图卡自己的深色底、装饰假地图）会被它打通成洞，但**画在它后面的东西会盖在它上面**。
+ *   v10 把地图放在 root 的 0 号位 = 整棵树的第一个画，于是后面那一整张深色卡片直接糊在它上面，
+ *   底图其实在出、只是被盖住了（所以诊断小字里「已挂载 / 已 onResume」一切正常却看不见图）。
+ *   而 v1 之所以能出图，是因为它挂在「地图卡」里、位置在地图卡自己的背景之后、装饰之前。
+ *   v11 就把 v1 这个唯一验证过的顺序找回来：
+ *     A. 首选：挂进地图卡，紧跟在透明的占位控件后面 → 盖住卡底，被车形/导航提示/按钮盖住；
+ *        界面重建会连卡一起拆掉，那就作废旧地图、按新卡重新建一个（每次都是全新的，不在老实例上
+ *        搬来搬去，v7 的空白就是这么来的）。
+ *     B. 兜底：8 秒还没出图，就自动把地图改挂到 root 的最上层并 setZOrderOnTop(true) 强制置顶，
+ *        即使真是层级问题也能硬露出来。走哪条路、到哪一步，诊断小字里都写着。
  */
 public class AmapMapView extends LiveMapView {
 
@@ -76,6 +90,11 @@ public class AmapMapView extends LiveMapView {
     private static String sLast = "启动";  // 最后一条状态（屏幕诊断最后一行用）
     private static TextView sDiagTv;
     private static boolean sHosting;      // 已经 post 了一次对齐任务
+    private static AmapMapView sOwner;    // 当前这张地图属于哪个占位控件（界面重建会造新的）
+    private static boolean sFallbackTop;  // 是否已经改走「root 顶层 + 强制置顶」
+    private static boolean sResumed;      // 是否已经 onResume 过
+    private static boolean sFallbackArmed;// 兜底计时器是否已经排上
+    private static boolean sInCard;       // 现在是不是挂在「地图卡」里
 
     private static boolean crashHooked;
     private static File diagFile;
@@ -292,6 +311,12 @@ public class AmapMapView extends LiveMapView {
         super.onAttachedToWindow();
         sCtx = getContext();
         sLongTarget = this;
+        // 界面重建（选语言 / 换主题）会造一个新的占位控件，旧的整棵界面已经拆掉了：
+        // 旧地图连卡一起被拆、Surface 已废，只能作废重建，不能拿旧实例硬搬（那就是 v7 的空白）。
+        if (sOwner != null && sOwner != this) {
+            discardOld(getContext());
+        }
+        sOwner = this;
         hideFakeMap();
         ensureMap(getContext());
         postHost();
@@ -368,78 +393,181 @@ public class AmapMapView extends LiveMapView {
         return null;
     }
 
-    /** 把自己的屏幕矩形算出来，把地图控件摆到 root 的 0 号位、正好盖住这块矩形。 */
+    /** v11：首选挂进地图卡（v1 的先后顺序），8 秒不出图再改走 root 顶层强制置顶。 */
     private void hostMap() {
+        if (sMap == null) return;
+        if (sFallbackTop) hostAtRoot();
+        else hostInCard();
+        armFallback();
+        refreshDiag();
+    }
+
+    /** 把旧地图作废：不摘、不搬，延迟销毁，然后让 ensureMap 重新建一个。 */
+    private static void discardOld(Context c) {
+        final View old = sMap;
+        sMap = null;
+        sAmap = null;
+        sBuilt = false;
+        sLoaded = false;
+        sResumed = false;
+        sFallbackTop = false;
+        sFallbackArmed = false;
+        sInCard = false;
+        sLast = "界面重建，旧地图作废";
+        diag(c, sLast);
+        if (old == null) return;
+        // 延迟销毁：此刻它已经从窗口摘下了，4.4 上不会再触发 v6 那个 updateWindow NPE
+        try {
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (old instanceof com.amap.api.maps.MapView) ((com.amap.api.maps.MapView) old).onDestroy();
+                        else if (old instanceof com.amap.api.maps.TextureMapView) ((com.amap.api.maps.TextureMapView) old).onDestroy();
+                        diag(sCtx, "旧地图已销毁");
+                    } catch (Throwable t) { diag(sCtx, "旧地图销毁异常 " + trace(t)); }
+                }
+            }, 2500);
+        } catch (Throwable t) { t.printStackTrace(); }
+    }
+
+    /** A：挂进地图卡，紧跟在透明占位控件后面（= v1 能出图的先后顺序：盖住卡底、被装饰盖住）。 */
+    private void hostInCard() {
         View map = sMap;
-        if (map == null) return;
-        ViewGroup root = findRoot();
-        if (root == null) {
-            note(getContext(), "找不到 root，地图无处安放");
-            return;
-        }
-        hideFakeMap();
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
+        ViewParent p = getParent();
+        if (!(p instanceof ViewGroup)) return;
+        ViewGroup card = (ViewGroup) p;
+        if (map.getParent() != card) {
+            ViewParent oldParent = map.getParent();
+            if (oldParent instanceof ViewGroup) {
+                try { ((ViewGroup) oldParent).removeView(map); } catch (Throwable t) { t.printStackTrace(); }
+            }
+            int idx = card.indexOfChild(this);
+            if (idx < 0) idx = card.getChildCount() - 1;
+            idx = Math.max(0, Math.min(idx + 1, card.getChildCount()));
+            try {
+                ViewGroup.LayoutParams lp = card.generateLayoutParams(
+                        new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                card.addView(map, idx, lp);
+                sInCard = true;
+                note(getContext(), "地图挂进地图卡（v1 顺序），index=" + idx);
+            } catch (Throwable t) {
+                note(getContext(), "挂进地图卡失败 " + trace(t));
+                return;
+            }
+        }
+        map.setVisibility(View.VISIBLE);
+        armFallback();
+        resumeMapOnce();
+        placeDiag();
+    }
 
+    /** B：兜底——挂到 root 最上层 + 强制置顶，任何层级遮挡都盖不住它。 */
+    private void hostAtRoot() {
+        View map = sMap;
+        ViewGroup root = findRoot();
+        if (root == null) { note(getContext(), "找不到 root，地图无处安放"); return; }
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        int[] lx = new int[1], ty = new int[1];
+        if (!screenRect(root, lx, ty)) return;
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+        lp.leftMargin = lx[0];
+        lp.topMargin = ty[0];
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
+
+        if (map.getParent() != root) {
+            ViewParent oldParent = map.getParent();
+            if (oldParent instanceof ViewGroup) {
+                try { ((ViewGroup) oldParent).removeView(map); } catch (Throwable t) { t.printStackTrace(); }
+            }
+            // 置顶必须在 surface 建起来之前设，挂上去以后才有一点用
+            try {
+                if (map instanceof SurfaceView) ((SurfaceView) map).setZOrderOnTop(true);
+            } catch (Throwable t) { t.printStackTrace(); }
+            try {
+                root.addView(map, lp);   // 追加 = root 最后一个孩子 = 画在最上面
+                sInCard = false;
+                sResumed = false;        // 换了父容器就是新 surface，得重新 onResume 一次
+                note(getContext(), "地图改挂 root 顶层并强制置顶，位置 " + lx[0] + "," + ty[0] + " 尺寸 " + w + "x" + h);
+            } catch (Throwable t) {
+                note(getContext(), "改挂 root 异常 " + trace(t));
+                return;
+            }
+        } else {
+            map.setLayoutParams(lp);
+            try {
+                if (map instanceof SurfaceView) ((SurfaceView) map).setZOrderOnTop(true);
+            } catch (Throwable t) { t.printStackTrace(); }
+        }
+        map.setVisibility(View.VISIBLE);
+        resumeMapOnce();
+        placeDiag();
+    }
+
+    /** 自己的屏幕矩形 → 相对 root 的左上角（放诊断小字用）。 */
+    private boolean screenRect(ViewGroup root, int[] lx, int[] ty) {
         int x = 0, y = 0;
         View v = this;
         while (v != root) {
             x += v.getLeft();
             y += v.getTop();
             ViewParent p = v.getParent();
-            if (!(p instanceof View)) return;
+            if (!(p instanceof View)) return false;
             v = (View) p;
         }
-        int lx = x - root.getPaddingLeft();
-        int ty = y - root.getPaddingTop();
-        if (lx < 0) lx = 0;
-        if (ty < 0) ty = 0;
+        lx[0] = Math.max(0, x - root.getPaddingLeft());
+        ty[0] = Math.max(0, y - root.getPaddingTop());
+        return true;
+    }
 
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
-        lp.leftMargin = lx;
-        lp.topMargin = ty;
-        lp.gravity = Gravity.TOP | Gravity.LEFT;
+    private void placeDiag() {
+        try {
+            ViewGroup root = findRoot();
+            if (root == null) return;
+            int[] lx = new int[1], ty = new int[1];
+            if (!screenRect(root, lx, ty)) return;
+            ensureDiagTv(root, lx[0], ty[0]);
+        } catch (Throwable t) { t.printStackTrace(); }
+    }
 
-        boolean added = false;
-        if (map.getParent() != root) {
-            ViewParent old = map.getParent();
-            if (old instanceof ViewGroup) {
-                try { ((ViewGroup) old).removeView(map); } catch (Throwable t) { t.printStackTrace(); }
-            }
-            try {
-                root.addView(map, 0, lp);
-                added = true;
-            } catch (Throwable t) {
-                note(getContext(), "addView 异常 " + trace(t));
-                return;
-            }
-        } else {
-            map.setLayoutParams(lp);
-            if (root.indexOfChild(map) != 0) {
-                try { root.removeView(map); root.addView(map, 0, lp); added = true; } catch (Throwable t) { t.printStackTrace(); }
-            }
-        }
-        map.setVisibility(getVisibility() == View.GONE ? View.GONE : View.VISIBLE);
-
-        // 诊断小字：贴在地图左上角，压在 root 最上层
-        ensureDiagTv(root, lx, ty);
-        if (added) {
-            diag(getContext(), "地图已挂到 root[0]，位置 " + lx + "," + ty + " 尺寸 " + w + "x" + h);
-            // 和 v1（能出图的那版）一样：挂上去之后要 onResume 一次，高德才开始出帧
+    /** 8 秒还没出图 → 自动改走 B 方案，不用再等下一版。 */
+    private void armFallback() {
+        if (sFallbackArmed || sLoaded) return;
+        sFallbackArmed = true;
+        try {
             new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                 @Override public void run() {
-                    try {
-                        if (sMap == null) return;
-                        if (sTexture) ((com.amap.api.maps.TextureMapView) sMap).onResume();
-                        else ((com.amap.api.maps.MapView) sMap).onResume();
-                        diag(getContext(), "地图 onResume（开始出帧）");
-                    } catch (Throwable t) {
-                        note(getContext(), "地图 onResume 异常 " + trace(t));
-                    }
+                    if (sLoaded || sFallbackTop || sMap == null) return;
+                    sFallbackTop = true;
+                    note(getContext(), "8 秒没出图，改挂 root 顶层置顶重试");
+                    try { hostAtRoot(); } catch (Throwable t) { note(getContext(), "改挂异常 " + trace(t)); }
                 }
-            }, 200);
+            }, 8000);
+        } catch (Throwable t) { t.printStackTrace(); }
+    }
+
+    /** 和 v1 一样：挂上去之后要 onResume 一次（且只一次）才开始出帧。 */
+    private void resumeMapOnce() {
+        if (sResumed) {
+            refreshDiag();
+            return;
         }
-        refreshDiag();
+        sResumed = true;
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (sMap == null) return;
+                    if (sTexture) ((com.amap.api.maps.TextureMapView) sMap).onResume();
+                    else ((com.amap.api.maps.MapView) sMap).onResume();
+                    diag(getContext(), "地图 onResume（开始出帧）");
+                } catch (Throwable t) {
+                    note(getContext(), "地图 onResume 异常 " + trace(t));
+                }
+            }
+        }, 200);
     }
 
     private static void ensureDiagTv(ViewGroup root, int x, int y) {
@@ -471,7 +599,9 @@ public class AmapMapView extends LiveMapView {
         final String txt = "高德 " + (sTexture ? "Texture" : "Surface")
                 + (sBuilt ? "" : " 未建") + (sLoaded ? " 已出图" : " 未出图")
                 + (sMap == null ? "" : (" " + sMap.getWidth() + "x" + sMap.getHeight()))
-                + "\n挂载：" + (sMap != null && sMap.getParent() != null ? "是" : "否")
+                + "\n方案：" + (sFallbackTop ? "root 顶层置顶" : "地图卡内") + (sInCard ? "" : "")
+                + " · 挂载：" + (sMap != null && sMap.getParent() != null ? "是" : "否")
+                + " · " + (sResumed ? "已开始" : "未开始")
                 + (sAmap == null ? " · 无地图对象" : "")
                 + "\n最后：" + (sLast == null ? "" : sLast);
         try {
