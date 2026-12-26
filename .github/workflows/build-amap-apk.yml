@@ -117,6 +117,20 @@ jobs:
           if not j.count(new2):
               j = j.replace(old2, new2, 1)
               changed.append('主题全免费')
+
+          # 3c) Main.java：rebuild 前先把高德 MapView 从布局里摘掉
+          #     车机是 Android 4.4(API 17)，root.removeAllViews() 期间改动兄弟节点会 NPE
+          old3 = '        root.removeAllViews();'
+          new3 = (
+              '        try { if (liveMap instanceof AmapMapView) ((AmapMapView) liveMap).detachMapNow(); }'
+              ' catch (Throwable __t) { __t.printStackTrace(); }\n'
+              '        try { root.removeAllViews(); }'
+              ' catch (Throwable __t2) { __t2.printStackTrace(); }'
+          )
+          assert j.count(old3) == 1, 'Main.java 里 root.removeAllViews 锚点没找到/不唯一'
+          if not j.count('detachMapNow()'):
+              j = j.replace(old3, new3, 1)
+              changed.append('rebuild 前摘地图')
           p.write_text(j)
 
           print('已打补丁:', ', '.join(changed) or '无（已打过）')
@@ -130,6 +144,8 @@ jobs:
           grep -n "com.amap.api.v2.apikey" -A1 app/src/main/AndroidManifest.xml
           grep -n "new AmapMapView" app/src/main/java/com/stradaos/launcher/Main.java
           grep -n "return Prem.known(id) || (Prem.free(id)" app/src/main/java/com/stradaos/launcher/Main.java
+          grep -n "detachMapNow()" app/src/main/java/com/stradaos/launcher/Main.java
+          grep -n "public void detachMapNow" app/src/main/java/com/stradaos/launcher/AmapMapView.java
 
       - name: 编译 debug APK
         run: |
