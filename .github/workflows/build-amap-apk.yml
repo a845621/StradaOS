@@ -100,6 +100,19 @@ jobs:
               changed.append('高德 Key')
           p.write_text(m)
 
+          # 4) AndroidManifest.xml：注册内置「本地音乐」播放器（首页播放器卡片会打开它）
+          m2 = pathlib.Path('app/src/main/AndroidManifest.xml').read_text()
+          if 'LocalMusicActivity' not in m2:
+              anchor_m = '</application>'
+              assert m2.count(anchor_m) == 1, 'manifest 的 </application> 不唯一'
+              act = ('        <activity android:name="com.stradaos.launcher.LocalMusicActivity"\n'
+                     '            android:label="本地音乐"\n'
+                     '            android:theme="@android:style/Theme.Holo.NoActionBar.Fullscreen"\n'
+                     '            android:configChanges="orientation|screenSize|keyboardHidden"/>\n')
+              m2 = m2.replace(anchor_m, act + anchor_m, 1)
+              pathlib.Path('app/src/main/AndroidManifest.xml').write_text(m2)
+              changed.append('本地音乐 Activity')
+
           # 3) Main.java：把首页地图换成高德实现（只动这一行）
           p = pathlib.Path('app/src/main/java/com/stradaos/launcher/Main.java')
           j = p.read_text()
@@ -131,6 +144,17 @@ jobs:
           if not j.count('detachMapNow()'):
               j = j.replace(old3, new3, 1)
               changed.append('rebuild 前摘地图')
+
+          # 3d) Main.java：点播放器卡片时优先打开内置「本地音乐」播放器
+          #     （位置放在 Bluetooth / Android Auto 之后，所以蓝牙音乐、车机互联仍然优先）
+          old4 = '        String p = firstInstalled(MUSIC_PKGS);'
+          new4 = ('        try { startActivity(new Intent(this, LocalMusicActivity.class)); return; }'
+                  ' catch (Throwable __t4) { __t4.printStackTrace(); }\n'
+                  '        String p = firstInstalled(MUSIC_PKGS);')
+          assert j.count(old4) == 1, 'Main.java 里 firstInstalled(MUSIC_PKGS) 锚点没找到/不唯一'
+          if not j.count('LocalMusicActivity.class'):
+              j = j.replace(old4, new4, 1)
+              changed.append('播放器卡片接本机音乐')
           p.write_text(j)
 
           print('已打补丁:', ', '.join(changed) or '无（已打过）')
@@ -146,6 +170,9 @@ jobs:
           grep -n "return Prem.known(id) || (Prem.free(id)" app/src/main/java/com/stradaos/launcher/Main.java
           grep -n "detachMapNow()" app/src/main/java/com/stradaos/launcher/Main.java
           grep -n "public void detachMapNow" app/src/main/java/com/stradaos/launcher/AmapMapView.java
+          grep -n "LocalMusicActivity" app/src/main/AndroidManifest.xml
+          grep -n "LocalMusicActivity.class" app/src/main/java/com/stradaos/launcher/Main.java
+          ls -l app/src/main/java/com/stradaos/launcher/LocalMusicActivity.java
 
       - name: 编译 debug APK
         run: |
