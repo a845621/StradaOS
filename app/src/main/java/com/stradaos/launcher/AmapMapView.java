@@ -3,6 +3,8 @@ package com.stradaos.launcher;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Point;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
@@ -10,6 +12,7 @@ import android.view.ViewParent;
 import com.amap.api.maps.AMap;
 import com.amap.api.maps.CameraUpdateFactory;
 import com.amap.api.maps.MapView;
+import com.amap.api.maps.TextureMapView;
 import com.amap.api.maps.model.BitmapDescriptorFactory;
 import com.amap.api.maps.model.LatLng;
 import com.amap.api.maps.model.Marker;
@@ -18,26 +21,33 @@ import com.amap.api.maps.model.Polyline;
 import com.amap.api.maps.model.PolylineOptions;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 
 /**
- * 高德地图版「首页实时地图」—— v5（v2 的功能 + 启动期降风险 + 崩溃日志）。
+ * 高德地图版「首页实时地图」—— v8。
  *
- * v5 相对 v2 的改动（都是为了“一进首页就闪退”这个问题）：
- *   1. 启动期不再碰高德的原生图层：路况 setTrafficEnabled 改到“第一次拿到 GPS 定位之后”再开，
- *      不再在 MapView 刚创建、还没出第一帧时调用；
- *   2. 不再在 onAttachedToWindow 里画路线（那时 Nav / 高德相机都不一定就绪），改为拿到定位后再画；
- *   3. 夜间底图也推迟到拿到定位后再切，创建时一律 NORMAL（和能正常出图的 v1 一致）；
- *   4. 装一个未捕获异常处理器，把堆栈写到
- *      /sdcard/Android/data/<包名>/files/crash.txt，下次闪退把这个文件发出来即可定位；
- *   5. 其余能力保持不变：导航路线（主线 + 备选）、实时路况、搜索/选点图钉、缩放接管、
- *      长按取点、夜间底图、GPS 纠偏。
+ * 为什么从 MapView 换成 TextureMapView：
+ *   v6（拆树前 removeView + onDestroy）在车机上崩在 SurfaceView.updateWindow（surface 已释放，
+ *   但 4.4 的 ViewTreeObserver 还挂着一次 onPreDraw）；
+ *   v7（MapView 进程级单例、永不销毁、复用它）不再崩，但车机上底图整块不出来
+ *   —— 被摘下再挂回去的 SurfaceView 已经把 GL 渲染目标丢了，SDK 也不会自己重建。
  *
- * 前提：AndroidManifest 里必须有 com.amap.api.v2.apikey，否则地图灰屏（但不崩）。
+ *   结论：这套 4.4 车机上「SurfaceView + 拆装」这条路两头都堵。
+ *   v8 改用 TextureMapView（TextureView 实现，不碰 SurfaceView.updateWindow，
+ *   拆装/重建都能自己重建纹理），并且恢复成「每次重建新建一个实例」，
+ *   销毁动作延后到拆树结束之后（postDelayed），避免在 removeAllViews 循环里动 native。
+ *
+ * 另外新增诊断文件 map.txt（/sdcard/Android/data/<包名>/files/map.txt）：
+ * 创建 / 挂载 / 尺寸 / onResume / onPause / onDestroy / 底图加载完成回调 / 异常堆栈，
+ * 全部按时间顺序写进去。下次真机上底图不出来，只看这一个文件就能分清是
+ * 「控件没建出来」「控件 0x0」「底图瓦片没加载」还是「跑的时候抛异常」。
  */
 public class AmapMapView extends LiveMapView {
 
@@ -46,26 +56,24 @@ public class AmapMapView extends LiveMapView {
     private static final int COLOR_ALT         = 0xB32F7DFF;  // 备选路线（半透明蓝）
 
     private static boolean crashHooked;   // 整个进程只装一次
+    private static File diagFile;         // map.txt
+    private static long t0;
 
-    // v7：全进程只保留一个高德 MapView，重建界面时"搬"过去复用，永不 remove+destroy。
-    // Android 4.4 上 SurfaceView 一旦销毁，下一帧 onPreDraw 会在 SurfaceView.updateWindow 里 NPE。
-    private static MapView sMv;
-    private static AMap sAmap;
-
-    private MapView mv;
+    private View mv;                      // TextureMapView（首选）或 MapView（兜底）
     private AMap amap;
+    private boolean texture;              // 当前 mv 是不是 TextureMapView
 
-    private Marker car;                  // 车标
-    private Marker pin;                  // 搜索/选点图钉
-    private Polyline routeEdge, routeIn; // 当前路线（描边 + 主色）
+    private Marker car;                   // 车标
+    private Marker pin;                   // 搜索/选点图钉
+    private Polyline routeEdge, routeIn;  // 当前路线（描边 + 主色）
     private final List<Polyline> altLines = new ArrayList<Polyline>();
 
     private boolean fix;
     private boolean exploring;
-    private boolean released;           // 已经被卸载/主动清掉，之后不再碰 native
-    private boolean night;              // 当前底图是否为夜间
-    private boolean nightApplied;       // 是否已经按时间切过一次
-    private boolean trafficOn;          // 路况图层是否已成功打开
+    private boolean released;             // 已经被卸载/主动清掉，之后不再碰 native
+    private boolean night;                // 当前底图是否为夜间
+    private boolean nightApplied;         // 是否已经按时间切过一次
+    private boolean trafficOn;            // 路况图层是否已成功打开
     private int zoomLevel = 17;
     private LatLng lastPos;
     private float pressXv, pressYv;
@@ -79,6 +87,37 @@ public class AmapMapView extends LiveMapView {
         setWillNotDraw(true);
         installCrashLog(c);
         ensureMap(c);
+    }
+
+    // ---------------------------------------------------------------- 诊断日志
+
+    /** map.txt：一行一件事，带相对启动的毫秒数。只写，不抛。 */
+    static void diag(Context c, String s) {
+        try {
+            if (diagFile == null) {
+                File dir = c.getExternalFilesDir(null);
+                if (dir == null) dir = c.getFilesDir();
+                if (dir == null) return;
+                dir.mkdirs();
+                diagFile = new File(dir, "map.txt");
+                t0 = System.currentTimeMillis();
+                PrintWriter w = new PrintWriter(new OutputStreamWriter(
+                        new FileOutputStream(diagFile, false), "UTF-8"), true);
+                w.println("start=" + new Date());
+                w.println("pkg=" + c.getPackageName());
+                w.close();
+            }
+            PrintWriter w = new PrintWriter(new OutputStreamWriter(
+                    new FileOutputStream(diagFile, true), "UTF-8"), true);
+            w.println("+" + (System.currentTimeMillis() - t0) + "ms  " + s);
+            w.close();
+        } catch (Throwable ignored) { }
+    }
+
+    private static String trace(Throwable t) {
+        StringWriter sw = new StringWriter();
+        t.printStackTrace(new PrintWriter(sw));
+        return sw.toString();
     }
 
     // ---------------------------------------------------------------- 崩溃日志
@@ -103,55 +142,80 @@ public class AmapMapView extends LiveMapView {
                         w.flush();
                         w.close();
                     }
+                    diag(app, "!!! 未捕获异常 " + e);
                 } catch (Throwable ignored) { }
                 if (prev != null) prev.uncaughtException(th, e);
             }
         });
     }
 
-    // ---------------------------------------------------------------- 初始化（与 v1 完全一致的最小集）
+    // ---------------------------------------------------------------- 初始化
 
     private void ensureMap(Context c) {
         if (mv != null) return;
-        if (sMv != null) {
-            // 复用上一次的实例：不 new、不 onCreate、不 destroy，SurfaceView 生命周期连续
-            mv = sMv;
-            amap = sAmap;
-            try { if (amap != null) amap.clear(); } catch (Throwable ignored) { }
-            car = null;
-            pin = null;
-            routeEdge = null;
-            routeIn = null;
-            altLines.clear();
-            trafficOn = false;
-            nightApplied = false;
-            fix = false;
-            bindListeners();                 // 长按回调必须绑到"当前"实例上
+        try {
+            AmapSupport.init(c);                 // 隐私合规 + Key，必须在创建地图控件之前
+        } catch (Throwable t) {
+            diag(c, "AmapSupport.init 异常 " + trace(t));
+        }
+
+        // 首选 TextureMapView：TextureView 实现，拆装/重建不会像 SurfaceView 那样丢 GL 目标
+        try {
+            TextureMapView tmv = new TextureMapView(c);
+            tmv.onCreate(null);
+            AMap m = tmv.getMap();
+            if (m != null) {
+                mv = tmv;
+                amap = m;
+                texture = true;
+                diag(c, "new TextureMapView 成功");
+            } else {
+                diag(c, "TextureMapView.getMap() 为 null，改试 MapView");
+                try { tmv.onDestroy(); } catch (Throwable ignored) { }
+            }
+        } catch (Throwable t) {
+            diag(c, "new TextureMapView 失败，改试 MapView：" + trace(t));
+        }
+
+        if (mv == null) {
+            try {
+                MapView smv = new MapView(c);
+                smv.onCreate(null);
+                AMap m = smv.getMap();
+                if (m != null) {
+                    mv = smv;
+                    amap = m;
+                    texture = false;
+                    diag(c, "new MapView（SurfaceView 兜底）成功");
+                }
+            } catch (Throwable t) {
+                diag(c, "new MapView 也失败：" + trace(t));
+            }
+        }
+
+        if (amap == null) {
+            diag(c, "地图控件创建失败，本次不显示底图");
             return;
         }
+
         try {
-            AmapSupport.init(c);                 // 隐私合规 + Key，必须在 new MapView 之前
-            mv = new MapView(c);
-            mv.onCreate(null);
-            amap = mv.getMap();
-            if (amap != null) {
-                amap.setMapType(AMap.MAP_TYPE_NORMAL);   // 夜间底图等拿到定位后再切
-                amap.getUiSettings().setZoomControlsEnabled(false);
-                amap.getUiSettings().setMyLocationButtonEnabled(false);
-                amap.getUiSettings().setRotateGesturesEnabled(false);
-                amap.getUiSettings().setTiltGesturesEnabled(false);
-            }
-            sMv = mv;                        // 记成进程级单例，重建界面时复用
-            sAmap = amap;
-            bindListeners();
+            amap.setMapType(AMap.MAP_TYPE_NORMAL);   // 夜间底图等拿到定位后再切
+            amap.getUiSettings().setZoomControlsEnabled(false);
+            amap.getUiSettings().setMyLocationButtonEnabled(false);
+            amap.getUiSettings().setRotateGesturesEnabled(false);
+            amap.getUiSettings().setTiltGesturesEnabled(false);
+            amap.setOnMapLoadedListener(new AMap.OnMapLoadedListener() {
+                @Override public void onMapLoaded() {
+                    diag(getContext(), "底图加载完成回调 onMapLoaded（瓦片已出图）");
+                }
+            });
         } catch (Throwable t) {
-            t.printStackTrace();
-            mv = null;
-            amap = null;
+            diag(c, "底图参数设置异常 " + trace(t));
         }
+        bindListeners();
     }
 
-    /** 长按回调：每次复用/新建都要重绑，否则回调还挂在被回收的旧实例上。 */
+    /** 长按回调：每次新建都要绑，否则回调挂在旧实例上。 */
     private void bindListeners() {
         if (amap == null) return;
         try {
@@ -174,6 +238,33 @@ public class AmapMapView extends LiveMapView {
         return h >= 19 || h < 7;
     }
 
+    // ---------------------------------------------------------------- 生命周期转发
+
+    private void lifeOnResume() {
+        if (mv == null) return;
+        try {
+            if (texture) ((TextureMapView) mv).onResume(); else ((MapView) mv).onResume();
+            diag(getContext(), "onResume");
+        } catch (Throwable t) { diag(getContext(), "onResume 异常 " + trace(t)); }
+    }
+
+    private void lifeOnPause() {
+        if (mv == null) return;
+        try {
+            if (texture) ((TextureMapView) mv).onPause(); else ((MapView) mv).onPause();
+            diag(getContext(), "onPause");
+        } catch (Throwable t) { diag(getContext(), "onPause 异常 " + trace(t)); }
+    }
+
+    private void lifeOnDestroy() {
+        if (mv == null) return;
+        View local = mv;
+        try {
+            if (texture) ((TextureMapView) local).onDestroy(); else ((MapView) local).onDestroy();
+            diag(getContext(), "onDestroy（释放 native）");
+        } catch (Throwable t) { diag(getContext(), "onDestroy 异常 " + trace(t)); }
+    }
+
     // ---------------------------------------------------------------- 挂载 / 卸载
 
     @Override
@@ -182,9 +273,12 @@ public class AmapMapView extends LiveMapView {
         released = false;
         ensureMap(getContext());
         ViewParent p = getParent();
-        if (mv == null || !(p instanceof ViewGroup)) return;
+        if (mv == null || !(p instanceof ViewGroup)) {
+            diag(getContext(), "挂载失败：mv=" + (mv == null ? "null" : "ok") + " parent=" + p);
+            return;
+        }
         ViewGroup vg = (ViewGroup) p;
-        if (mv.getParent() != null) {                 // v7：还挂在旧布局上就搬过来，不销毁
+        if (mv.getParent() != null) {                 // 还在旧布局上就先摘下来
             try {
                 ViewParent old = mv.getParent();
                 if (old instanceof ViewGroup) ((ViewGroup) old).removeView(mv);
@@ -196,22 +290,31 @@ public class AmapMapView extends LiveMapView {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             try {
                 vg.addView(mv, vg.indexOfChild(this) + 1, lp);
-            } catch (Throwable t) { t.printStackTrace(); }
+            } catch (Throwable t) {
+                diag(getContext(), "addView 异常 " + trace(t));
+            }
         }
         mv.setVisibility(getVisibility());
-        try { mv.onResume(); } catch (Throwable t) { t.printStackTrace(); }
+        lifeOnResume();
+        final View check = mv;
+        final int selfW = getWidth(), selfH = getHeight();
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                diag(getContext(), "尺寸检查：我=" + selfW + "x" + selfH
+                        + " 地图=" + check.getWidth() + "x" + check.getHeight()
+                        + " 可见=" + check.getVisibility());
+            }
+        }, 1500);
     }
 
     /**
-     * 重建界面（选语言、换主题都会走 Main.build0 → root.removeAllViews）之前的预处理。
-     *
-     * v6 在这里 removeView + onDestroy，结果 Android 4.4 下一帧的 onPreDraw 崩在
-     * SurfaceView.updateWindow（surface 已销毁）。v7 改成：只把地图视图从父布局"摘下来"，
-     * 不销毁、不 onDestroy，实例留在 sMv 里，等新界面 onAttachedToWindow 时再挂回去。
+     * 重建界面（选语言、换主题都会走 Main.build0 → root.removeAllViews）之前的预处理：
+     * 先 onPause，再把地图视图从父布局摘下来（此时层级完整，安全）；
+     * onDestroy 用 postDelayed 推到拆树之后再执行，避免在 removeAllViews 循环里动 native。
      */
     public void detachMapNow() {
         released = true;
-        MapView mvLocal = mv;
+        View local = mv;
         mv = null;
         amap = null;
         car = null;
@@ -221,19 +324,32 @@ public class AmapMapView extends LiveMapView {
         altLines.clear();
         trafficOn = false;
         nightApplied = false;
-        if (mvLocal == null) return;
-        try { mvLocal.onPause(); } catch (Throwable t) { t.printStackTrace(); }
+        if (local == null) return;
         try {
-            ViewParent p = mvLocal.getParent();
-            if (p instanceof ViewGroup) ((ViewGroup) p).removeView(mvLocal);
-        } catch (Throwable t) { t.printStackTrace(); }
-        // 注意：不调用 onDestroy()，sMv/sAmap 继续持有实例，供下次复用
+            if (texture) ((TextureMapView) local).onPause(); else ((MapView) local).onPause();
+            diag(getContext(), "detachMapNow: onPause");
+        } catch (Throwable t) { diag(getContext(), "detachMapNow onPause 异常 " + trace(t)); }
+        try {
+            ViewParent p = local.getParent();
+            if (p instanceof ViewGroup) ((ViewGroup) p).removeView(local);
+        } catch (Throwable t) { diag(getContext(), "detachMapNow removeView 异常 " + trace(t)); }
+
+        final View dying = local;
+        final boolean tex = texture;
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (tex) ((TextureMapView) dying).onDestroy(); else ((MapView) dying).onDestroy();
+                    diag(getContext(), "延后 onDestroy 完成（拆树已结束）");
+                } catch (Throwable t) { diag(getContext(), "延后 onDestroy 异常 " + trace(t)); }
+            }
+        }, 600);
     }
 
     @Override
     protected void onDetachedFromWindow() {
         released = true;
-        final MapView mvLocal = mv;
+        final View local = mv;
         mv = null;
         amap = null;
         car = null;
@@ -241,15 +357,16 @@ public class AmapMapView extends LiveMapView {
         trafficOn = false;
         nightApplied = false;
         super.onDetachedFromWindow();
-        if (mvLocal == null) return;
-        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+        if (local == null) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override public void run() {
-                try { mvLocal.onPause(); } catch (Throwable t) { t.printStackTrace(); }
                 try {
-                    ViewParent p = mvLocal.getParent();
-                    if (p instanceof ViewGroup) ((ViewGroup) p).removeView(mvLocal);
-                } catch (Throwable t) { t.printStackTrace(); }
-                // 不 onDestroy：实例由 sMv 持有，下一帧/下次重建继续用
+                    ViewParent p = local.getParent();
+                    if (p instanceof ViewGroup) ((ViewGroup) p).removeView(local);
+                    if (texture) ((TextureMapView) local).onPause(); else ((MapView) local).onPause();
+                    if (texture) ((TextureMapView) local).onDestroy(); else ((MapView) local).onDestroy();
+                    diag(getContext(), "onDetachedFromWindow：已摘除并释放");
+                } catch (Throwable t) { diag(getContext(), "onDetachedFromWindow 异常 " + trace(t)); }
             }
         });
     }
@@ -264,13 +381,11 @@ public class AmapMapView extends LiveMapView {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         if (released || mv == null) return;
-        try {
-            if (visibility == VISIBLE) mv.onResume(); else mv.onPause();
-        } catch (Throwable t) { t.printStackTrace(); }
+        if (visibility == VISIBLE) lifeOnResume(); else lifeOnPause();
     }
 
     @Override
-    protected void onDraw(Canvas c) { /* 底图由高德 MapView 画，本类不画 */ }
+    protected void onDraw(Canvas c) { /* 底图由高德地图控件画，本类不画 */ }
 
     // ---------------------------------------------------------------- GPS 与车标
 
@@ -279,7 +394,6 @@ public class AmapMapView extends LiveMapView {
         if (Double.isNaN(la) || Double.isNaN(lo) || amap == null) return;
         fix = true;
         try {
-            // 地图已经出过图、也拿到定位了，这时候再开路况/切夜间底图最安全
             applyNightIfNeeded();
             enableTrafficOnce();
             maybeRefreshRoute();
@@ -290,17 +404,18 @@ public class AmapMapView extends LiveMapView {
                 car = amap.addMarker(new MarkerOptions().position(p).anchor(0.5f, 0.5f)
                         .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE)));
                 amap.moveCamera(CameraUpdateFactory.newLatLngZoom(p, zoomLevel));
+                diag(getContext(), String.format("首帧定位 %.6f,%.6f 相机锁定", g[0], g[1]));
             } else {
                 car.setPosition(p);
                 if (!Float.isNaN(br)) car.setRotateAngle(-br);
                 if (!exploring) amap.animateCamera(CameraUpdateFactory.newLatLng(p));
             }
         } catch (Throwable t) {
-            t.printStackTrace();
+            diag(getContext(), "setPosition 异常 " + trace(t));
         }
     }
 
-    /** 路况图层只开一次，而且推迟到地图真正出图之后，避免启动期碰原生图层。 */
+    /** 路况图层只开一次，而且推迟到地图真正出图之后。 */
     private void enableTrafficOnce() {
         if (trafficOn || amap == null) return;
         try {
@@ -323,7 +438,8 @@ public class AmapMapView extends LiveMapView {
     @Override
     public String diag() {
         if (amap == null) return "高德地图 · 高德视图创建失败";
-        return "高德地图 · " + (fix ? "GPS 已定位" : "等待 GPS")
+        return "高德地图·" + (texture ? "Texture" : "Surface") + " · "
+                + (fix ? "GPS 已定位" : "等待 GPS")
                 + " · 路况" + (trafficOn ? "开" : "待定位后开")
                 + " · " + (night ? "夜间" : "日间") + "底图";
     }
