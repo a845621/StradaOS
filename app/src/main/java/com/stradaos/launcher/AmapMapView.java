@@ -7,6 +7,7 @@ import android.graphics.Point;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -70,6 +71,16 @@ import java.util.List;
  *        搬来搬去，v7 的空白就是这么来的）。
  *     B. 兜底：8 秒还没出图，就自动把地图改挂到 root 的最上层并 setZOrderOnTop(true) 强制置顶，
  *        即使真是层级问题也能硬露出来。走哪条路、到哪一步，诊断小字里都写着。
+ *
+ * v12（车机实测 v11：map.txt 显示"挂进地图卡 index=1 → 底图已出图 onMapLoaded → onResume"，
+ *      但屏幕上地图区还是主题的紫色磨砂底，瓦片一个都没有）——说明**瓦片已经加载完、控件也活着，
+ *      只是屏幕上看到的仍是窗口内容，不是 Surface 那一层**。所以 v12 干三件事：
+ *   1. onResume 改成"挂上就立刻做一次 + 600ms 再补一次"（v1 就是立刻做的，v11 拖到加载完之后才做）。
+ *   2. 把「地图卡」的视图树原样写进 map.txt（祖先链 + 每个同级兄弟的类名 / 可见性 / 尺寸 / 有没有底色），
+ *      谁压在地图上面、谁是不透明的，一眼就能看出来。
+ *   3. 连续检查 Surface 是否真的建起来（valid / 尺寸 / 挂着 / 可见），
+ *      一旦"已出图 + Surface 有效"却还看不见，就自动 setZOrderOnTop(true) 把地图顶到 SurfaceFlinger 最上层再 onResume。
+ *   诊断小字改成 30 秒后才消失（之前 8 秒就没了，出问题时正好错过）。
  */
 public class AmapMapView extends LiveMapView {
 
@@ -95,6 +106,8 @@ public class AmapMapView extends LiveMapView {
     private static boolean sResumed;      // 是否已经 onResume 过
     private static boolean sFallbackArmed;// 兜底计时器是否已经排上
     private static boolean sInCard;       // 现在是不是挂在「地图卡」里
+    private static boolean sForcedTop;    // 是否已经强制置顶（setZOrderOnTop）
+    private static boolean sPolling;      // Surface 检查是否已经排上
 
     private static boolean crashHooked;
     private static File diagFile;
@@ -402,8 +415,82 @@ public class AmapMapView extends LiveMapView {
         refreshDiag();
     }
 
-    /** 把旧地图作废：不摘、不搬，延迟销毁，然后让 ensureMap 重新建一个。 */
-    private static void discardOld(Context c) {
+    /** 把「地图卡」的层级原样写进 map.txt：谁在地图上面、谁挡着，一眼就能看出来。 */
+    private static void dumpTree(View anchor) {
+        if (anchor == null) return;
+        try {
+            StringBuilder sb = new StringBuilder("视图树（自下而上）：");
+            View v = anchor;
+            while (v != null) {
+                sb.append("\n   ").append(v.getClass().getName())
+                  .append(" vis=").append(v.getVisibility())
+                  .append(" ").append(v.getWidth()).append("x").append(v.getHeight());
+                ViewParent p = v.getParent();
+                v = (p instanceof View) ? (View) p : null;
+            }
+            ViewParent p0 = anchor.getParent();
+            if (p0 instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) p0;
+                sb.append("\n同级（").append(p0.getClass().getSimpleName()).append("，共 ").append(g.getChildCount()).append(" 个）：");
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    View ch = g.getChildAt(i);
+                    if (ch == null) continue;
+                    sb.append("\n   [").append(i).append("] ").append(ch.getClass().getName().replace("com.stradaos.launcher.", ""))
+                      .append(" vis=").append(ch.getVisibility())
+                      .append(" ").append(ch.getWidth()).append("x").append(ch.getHeight())
+                      .append(" 底色=").append(ch.getBackground() == null ? "无" : "有");
+                }
+            }
+            diag(sCtx, sb.toString());
+        } catch (Throwable t) { diag(sCtx, "dumpTree 异常 " + trace(t)); }
+    }
+
+    /** 隔几秒看一眼 Surface 到底建没建起来、尺寸多少。 */
+    private static void pollSurface(final int attempt) {
+        if (attempt > 1 && !sPolling) return;
+        if (attempt == 1) sPolling = true;
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                if (sMap == null) return;
+                boolean valid = false;
+                try {
+                    if (sMap instanceof SurfaceView) {
+                        SurfaceHolder h = ((SurfaceView) sMap).getHolder();
+                        valid = h != null && h.getSurface() != null && h.getSurface().isValid();
+                    }
+                } catch (Throwable t) { }
+                diag(sCtx, "表面检查#" + attempt + " valid=" + valid
+                        + " 尺寸=" + sMap.getWidth() + "x" + sMap.getHeight()
+                        + " 挂着=" + (sMap.getParent() != null)
+                        + " 可见=" + sMap.getVisibility()
+                        + " 置顶=" + sForcedTop);
+                if (attempt == 3) maybeForceTop(valid);
+                if (attempt < 5) pollSurface(attempt + 1);
+            }
+        }, attempt == 1 ? 1500 : 2500);
+    }
+
+    /** 瓦片已经加载完、Surface 也有效，屏幕上却看不见 → 那就是被上层挡住了，强制把地图放到 SurfaceFlinger 最上层。 */
+    private static void maybeForceTop(boolean valid) {
+        if (sForcedTop || sMap == null) return;
+        if (!sLoaded || !valid) {
+            diag(sCtx, "暂不置顶：已出图=" + sLoaded + " surface=" + valid);
+            return;
+        }
+        sForcedTop = true;
+        try {
+            if (sMap instanceof SurfaceView) ((SurfaceView) sMap).setZOrderOnTop(true);
+            diag(sCtx, "已出图却看不见 → setZOrderOnTop(true) 强制置顶");
+        } catch (Throwable t) { diag(sCtx, "置顶异常 " + trace(t)); }
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                sResumed = false;
+                doResume("置顶后重新开始出帧");
+            }
+        }, 800);
+    }
+
+    /** 把旧地图作废：不摘、不搬，延迟销毁，然后让 ensureMap 重新建一个。 */    private static void discardOld(Context c) {
         final View old = sMap;
         sMap = null;
         sAmap = null;
@@ -451,6 +538,12 @@ public class AmapMapView extends LiveMapView {
                 card.addView(map, idx);
                 sInCard = true;
                 note(getContext(), "地图挂进地图卡（v1 顺序），index=" + idx);
+                dumpTree(this);
+                pollSurface(1);
+                final AmapMapView self = this;
+                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override public void run() { dumpTree(self); }
+                }, 2500);
             } catch (Throwable t) {
                 note(getContext(), "挂进地图卡失败 " + trace(t));
                 return;
@@ -548,25 +641,28 @@ public class AmapMapView extends LiveMapView {
         } catch (Throwable t) { t.printStackTrace(); }
     }
 
-    /** 和 v1 一样：挂上去之后要 onResume 一次（且只一次）才开始出帧。 */
+    /** 和 v1 一样：挂上去之后要 onResume 才开始出帧。现在挂上就立刻做一次，600ms 再补一次。 */
     private void resumeMapOnce() {
         if (sResumed) {
             refreshDiag();
             return;
         }
         sResumed = true;
+        doResume("挂上后立刻");
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-            @Override public void run() {
-                try {
-                    if (sMap == null) return;
-                    if (sTexture) ((com.amap.api.maps.TextureMapView) sMap).onResume();
-                    else ((com.amap.api.maps.MapView) sMap).onResume();
-                    diag(getContext(), "地图 onResume（开始出帧）");
-                } catch (Throwable t) {
-                    note(getContext(), "地图 onResume 异常 " + trace(t));
-                }
-            }
-        }, 200);
+            @Override public void run() { doResume("600ms 再补一次"); }
+        }, 600);
+    }
+
+    private static void doResume(String why) {
+        try {
+            if (sMap == null) return;
+            if (sTexture) ((com.amap.api.maps.TextureMapView) sMap).onResume();
+            else ((com.amap.api.maps.MapView) sMap).onResume();
+            diag(sCtx, "地图 onResume（" + why + "）");
+        } catch (Throwable t) {
+            diag(sCtx, "onResume 异常 " + trace(t));
+        }
     }
 
     private static void ensureDiagTv(ViewGroup root, int x, int y) {
@@ -598,10 +694,10 @@ public class AmapMapView extends LiveMapView {
         final String txt = "高德 " + (sTexture ? "Texture" : "Surface")
                 + (sBuilt ? "" : " 未建") + (sLoaded ? " 已出图" : " 未出图")
                 + (sMap == null ? "" : (" " + sMap.getWidth() + "x" + sMap.getHeight()))
-                + "\n方案：" + (sFallbackTop ? "root 顶层置顶" : "地图卡内") + (sInCard ? "" : "")
+                + "\n方案：" + (sFallbackTop ? "root 顶层" : "地图卡内")
+                + (sForcedTop ? "+强制置顶" : "")
                 + " · 挂载：" + (sMap != null && sMap.getParent() != null ? "是" : "否")
                 + " · " + (sResumed ? "已开始" : "未开始")
-                + (sAmap == null ? " · 无地图对象" : "")
                 + "\n最后：" + (sLast == null ? "" : sLast);
         try {
             tv.post(new Runnable() {
@@ -618,7 +714,7 @@ public class AmapMapView extends LiveMapView {
                 @Override public void run() {
                     try { tv.setVisibility(View.GONE); } catch (Throwable ignored) { }
                 }
-            }, 8000);
+            }, 30000);
         } catch (Throwable ignored) { }
     }
 
