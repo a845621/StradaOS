@@ -57,6 +57,7 @@ public class AmapMapView extends LiveMapView {
 
     private boolean fix;
     private boolean exploring;
+    private boolean released;           // 已经被卸载/主动清掉，之后不再碰 native
     private boolean night;              // 当前底图是否为夜间
     private boolean nightApplied;       // 是否已经按时间切过一次
     private boolean trafficOn;          // 路况图层是否已成功打开
@@ -147,6 +148,7 @@ public class AmapMapView extends LiveMapView {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        released = false;
         ensureMap(getContext());
         ViewParent p = getParent();
         if (mv == null || !(p instanceof ViewGroup) || mv.getParent() != null) return;
@@ -159,33 +161,71 @@ public class AmapMapView extends LiveMapView {
         mv.onResume();
     }
 
+    /**
+     * v6 关键修复：主界面 rebuild（选语言、改主题都会走 Main.build0）时会 root.removeAllViews()，
+     * 而高德 MapView 是本类的兄弟视图；如果在本类 onDetachedFromWindow 里同步 removeView，
+     * 就会在父布局的拆解循环里改动 children 数组 —— Android 4.4（车机是 API 17）上直接
+     * NullPointerException 崩在 ViewGroup.dispatchDetachedFromWindow。
+     * 所以：先把地图视图从父布局摘掉（此时层级还完整，摘除是安全的），再交给系统拆整棵树。
+     * Main.build0 里会在 removeAllViews() 之前调用本方法。
+     */
+    public void detachMapNow() {
+        released = true;
+        MapView mvLocal = mv;
+        mv = null;
+        amap = null;
+        car = null;
+        pin = null;
+        routeEdge = null;
+        routeIn = null;
+        altLines.clear();
+        trafficOn = false;
+        nightApplied = false;
+        if (mvLocal == null) return;
+        try {
+            ViewParent p = mvLocal.getParent();
+            if (p instanceof ViewGroup) ((ViewGroup) p).removeView(mvLocal);
+        } catch (Throwable t) { t.printStackTrace(); }
+        try { mvLocal.onPause(); } catch (Throwable t) { t.printStackTrace(); }
+        try { mvLocal.onDestroy(); } catch (Throwable t) { t.printStackTrace(); }
+    }
+
     @Override
     protected void onDetachedFromWindow() {
-        clearRoute();
-        if (mv != null) {
-            ViewParent p = mv.getParent();
-            if (p instanceof ViewGroup) ((ViewGroup) p).removeView(mv);
-            try { mv.onPause(); mv.onDestroy(); } catch (Throwable t) { t.printStackTrace(); }
-            mv = null;
-            amap = null;
-            car = null;
-            pin = null;
-            trafficOn = false;
-            nightApplied = false;
-        }
+        released = true;
+        // 不在父布局拆解循环里同步改兄弟节点：只 disarm 引用，真正的 remove/destroy 交给
+        // detachMapNow()（Main.build0 提前调用）或本方法末尾 post 到主线程执行。
+        final MapView mvLocal = mv;
+        final ViewParent pLocal = (mvLocal == null) ? null : mvLocal.getParent();
+        mv = null;
+        amap = null;
+        car = null;
+        pin = null;
+        trafficOn = false;
+        nightApplied = false;
         super.onDetachedFromWindow();
+        if (mvLocal == null) return;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (pLocal instanceof ViewGroup) ((ViewGroup) pLocal).removeView(mvLocal);
+                } catch (Throwable t) { t.printStackTrace(); }
+                try { mvLocal.onPause(); } catch (Throwable t) { t.printStackTrace(); }
+                try { mvLocal.onDestroy(); } catch (Throwable t) { t.printStackTrace(); }
+            }
+        });
     }
 
     @Override
     protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        if (mv != null) mv.setVisibility(visibility);
+        if (!released && mv != null) mv.setVisibility(visibility);
     }
 
     @Override
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
-        if (mv == null) return;
+        if (released || mv == null) return;
         try {
             if (visibility == VISIBLE) mv.onResume(); else mv.onPause();
         } catch (Throwable t) { t.printStackTrace(); }
