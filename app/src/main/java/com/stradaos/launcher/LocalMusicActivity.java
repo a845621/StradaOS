@@ -5,6 +5,7 @@ import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.media.AudioManager;
@@ -14,6 +15,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -22,11 +24,22 @@ import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -197,12 +210,36 @@ public class LocalMusicActivity extends Activity {
     private RowAdapter adapter;
     private boolean dragging;
 
+    // ---------------------------------------------------------------- 在线歌词
+    // 播放器里点右上角「歌词」开 / 关；开着的时候自动去网上按「歌手 歌名」找 LRC，
+    // 找到后跟着播放进度高亮并自动滚到当前这句。歌词会缓存到 cacheDir，同一首不重复请求。
+
+    static class LrcLine {
+        long t;
+        String s;
+        LrcLine(long t, String s) { this.t = t; this.s = s; }
+    }
+
+    private FrameLayout lrcPanel;
+    private ScrollView lrcScroll;
+    private LinearLayout lrcBox;
+    private TextView lrcHint, lrcBtn;
+    private boolean lrcOn;
+    private final List<LrcLine> lrcLines = new ArrayList<LrcLine>();
+    private int lrcCur = -1;
+    private String lrcKey = "";      // 当前歌词对应的「歌手 歌名」
+    private int lrcSeq = 0;          // 异步序号，防止上一首的结果盖住这一首
+    private int lastTrack = -1;      // 上一次看到的曲目下标（首页卡片切歌时也能跟上）
+    private SharedPreferences prefs;
+
     // ---------------------------------------------------------------- 界面
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         sApp = getApplicationContext() == null ? this : getApplicationContext();
+        prefs = getSharedPreferences("local_music", MODE_PRIVATE);
+        lrcOn = prefs.getBoolean("lrc_on", false);
         startBeat();
         grabMediaKeys();
         float d = getResources().getDisplayMetrics().density;
@@ -239,6 +276,13 @@ public class LocalMusicActivity extends Activity {
         });
         top.addView(rescan);
 
+        lrcBtn = text("歌词", 14, 0xFF9AA4B2);
+        lrcBtn.setPadding((int) (10 * d), 0, (int) (10 * d), 0);
+        lrcBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setLrc(!lrcOn); }
+        });
+        top.addView(lrcBtn);
+
         TextView other = text("其他音乐App", 14, 0xFFFF6A3D);
         other.setPadding((int) (10 * d), 0, 0, 0);
         other.setOnClickListener(new View.OnClickListener() {
@@ -266,6 +310,24 @@ public class LocalMusicActivity extends Activity {
         empty.setGravity(Gravity.CENTER);
         empty.setPadding((int) (30 * d), (int) (30 * d), (int) (30 * d), (int) (30 * d));
         listWrap.addView(empty, new FrameLayout.LayoutParams(-1, -1));
+
+        // 歌词面板：盖在列表上，点顶栏「歌词」开关
+        lrcPanel = new FrameLayout(this);
+        lrcPanel.setBackgroundColor(0xF00F1216);
+        LinearLayout pc = new LinearLayout(this);
+        pc.setOrientation(LinearLayout.VERTICAL);
+        lrcPanel.addView(pc, new FrameLayout.LayoutParams(-1, -1));
+        lrcHint = text("", 13, 0xFF8A93A0);
+        lrcHint.setPadding((int) (18 * d), (int) (10 * d), (int) (18 * d), (int) (2 * d));
+        pc.addView(lrcHint, new LinearLayout.LayoutParams(-1, -2));
+        lrcScroll = new ScrollView(this);
+        pc.addView(lrcScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        lrcBox = new LinearLayout(this);
+        lrcBox.setOrientation(LinearLayout.VERTICAL);
+        lrcBox.setPadding(0, (int) (8 * d), 0, (int) (40 * d));
+        lrcScroll.addView(lrcBox, new FrameLayout.LayoutParams(-1, -2));
+        lrcPanel.setVisibility(View.GONE);
+        listWrap.addView(lrcPanel, new FrameLayout.LayoutParams(-1, -1));
 
         // 底部播放条
         LinearLayout bottom = new LinearLayout(this);
@@ -333,6 +395,7 @@ public class LocalMusicActivity extends Activity {
         });
 
         setContentView(root);
+        applyLrcUi();
 
         if (sTracks.isEmpty()) startScan(false);
         else { shown.clear(); shown.addAll(sTracks); adapter.notifyDataSetChanged(); refreshEmpty(); }
@@ -360,6 +423,256 @@ public class LocalMusicActivity extends Activity {
         super.onDestroy();
         ui.removeCallbacks(tick);
         // 故意不 stop/release：退回首页后继续放；要停就点暂停
+    }
+
+    // ---------------------------------------------------------------- 在线歌词
+
+    private void setLrc(boolean on) {
+        lrcOn = on;
+        try { prefs.edit().putBoolean("lrc_on", on).apply(); } catch (Throwable ignored) { }
+        applyLrcUi();
+    }
+
+    private void applyLrcUi() {
+        if (lrcBtn != null) lrcBtn.setTextColor(lrcOn ? 0xFFFF6A3D : 0xFF9AA4B2);
+        if (lrcPanel != null) lrcPanel.setVisibility(lrcOn ? View.VISIBLE : View.GONE);
+        if (!lrcOn) return;
+        Track t = current();
+        if (t == null) {
+            if (lrcHint != null) lrcHint.setText("先放一首歌，这里会显示在线歌词");
+            return;
+        }
+        loadLyrics(t);
+    }
+
+    private Track current() {
+        if (sIndex >= 0 && sIndex < shown.size()) return shown.get(sIndex);
+        if (sIndex >= 0 && sIndex < sTracks.size()) return sTracks.get(sIndex);
+        return null;
+    }
+
+    /** 去网上找这首的 LRC：命中缓存就直接用，否则走酷狗公开的歌词接口（纯 HTTP，4.4 上不会卡 TLS）。 */
+    private void loadLyrics(final Track t) {
+        final String title = t.title == null ? nameOf(t.path) : t.title;
+        final String artist = t.artist == null ? "" : t.artist;
+        final long ms = t.ms;
+        final String key = (artist.length() > 0 ? artist + " " : "") + title;
+        if (key.equals(lrcKey)) return;
+        lrcKey = key;
+        final int seq = ++lrcSeq;
+        lrcLines.clear();
+        lrcCur = -1;
+        renderLyrics();
+        lrcHint.setText("正在找《" + title + "》的歌词…");
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        String body = cachedLrc(key);
+                        if (body == null) {
+                            body = fetchLrc(title, artist);
+                            if (body != null) saveLrc(key, body);
+                        }
+                        final String got = body;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (seq != lrcSeq) return;
+                                parseLrc(got);
+                                renderLyrics();
+                                if (lrcLines.isEmpty()) {
+                                    lrcHint.setText("没找到《" + title + "》的在线歌词（可换下一首试试）");
+                                } else {
+                                    lrcHint.setText("");
+                                }
+                            }
+                        });
+                    }
+                }).start();
+            }
+        }, 200);
+    }
+
+    private String cachedLrc(String key) {
+        try {
+            File f = new File(getCacheDir(), "lrc_" + md5(key) + ".txt");
+            if (!f.exists() || f.length() == 0) return null;
+            byte[] b = new byte[(int) f.length()];
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            int off = 0;
+            while (off < b.length) {
+                int n = in.read(b, off, b.length - off);
+                if (n <= 0) break;
+                off += n;
+            }
+            in.close();
+            return new String(b, 0, off, "UTF-8");
+        } catch (Throwable e) { return null; }
+    }
+
+    private void saveLrc(String key, String body) {
+        try {
+            File f = new File(getCacheDir(), "lrc_" + md5(key) + ".txt");
+            FileOutputStream out = new FileOutputStream(f);
+            out.write(body.getBytes("UTF-8"));
+            out.close();
+        } catch (Throwable ignored) { }
+    }
+
+    /** 酷狗：搜歌拿 hash → 查歌词候选拿 id/accesskey → 下 LRC（base64）。 */
+    private String fetchLrc(String title, String artist) {
+        try {
+            String kw = (artist.length() > 0 ? artist + " - " : "") + title;
+            String q = URLEncoder.encode(kw, "UTF-8");
+            String s1 = http("http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=" + q + "&page=1&pagesize=5");
+            if (s1 == null) return null;
+            String hash = null;
+            int durSec = 0;
+            try {
+                JSONObject o = new JSONObject(s1);
+                JSONArray info = o.getJSONObject("data").getJSONArray("info");
+                for (int i = 0; i < info.length(); i++) {
+                    JSONObject it = info.getJSONObject(i);
+                    String h = it.optString("hash", "");
+                    if (h.length() > 0) { hash = h; durSec = it.optInt("duration", 0); break; }
+                }
+            } catch (Throwable e) { return null; }
+            if (hash == null) return null;
+
+            String s2 = http("http://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=" + q
+                    + "&duration=" + durSec + "&hash=" + hash);
+            if (s2 == null) return null;
+            String id = null, ak = null;
+            try {
+                JSONObject o2 = new JSONObject(s2);
+                JSONArray cand = o2.optJSONArray("candidates");
+                if (cand == null || cand.length() == 0) return null;
+                JSONObject c0 = cand.getJSONObject(0);
+                id = c0.optString("id", "");
+                ak = c0.optString("accesskey", "");
+            } catch (Throwable e) { return null; }
+            if (id == null || id.length() == 0) return null;
+
+            String s3 = http("http://lyrics.kugou.com/download?ver=1&client=pc&id=" + id
+                    + "&accesskey=" + ak + "&fmt=lrc&charset=utf8");
+            if (s3 == null) return null;
+            String content;
+            try {
+                content = new JSONObject(s3).optString("content", "");
+            } catch (Throwable e) { return null; }
+            if (content == null || content.length() == 0) return null;
+            return new String(Base64.decode(content, Base64.DEFAULT), "UTF-8");
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private static String http(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(6000);
+            c.setReadTimeout(9000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 4.4)");
+            c.setRequestProperty("Accept", "*/*");
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            in.close();
+            return new String(bo.toByteArray(), "UTF-8");
+        } catch (Throwable e) {
+            return null;
+        } finally {
+            if (c != null) { try { c.disconnect(); } catch (Throwable ignored) { } }
+        }
+    }
+
+    private static String md5(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] b = md.digest(s.getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < b.length; i++) {
+                int v = b[i] & 0xFF;
+                if (v < 16) sb.append('0');
+                sb.append(Integer.toHexString(v));
+            }
+            return sb.toString();
+        } catch (Throwable e) { return Integer.toHexString(s.hashCode()); }
+    }
+
+    /** 解析 LRC：[mm:ss.xx]词（一行可以带多个时间标签）。 */
+    private void parseLrc(String body) {
+        lrcLines.clear();
+        if (body == null) return;
+        String[] rows = body.replace("\r", "").split("\n");
+        for (int r = 0; r < rows.length; r++) {
+            String line = rows[r].trim();
+            if (line.length() < 5 || line.charAt(0) != '[') continue;
+            int i = 0;
+            ArrayList<Long> times = new ArrayList<Long>();
+            while (i < line.length() && line.charAt(i) == '[') {
+                int e = line.indexOf(']', i);
+                if (e < 0) break;
+                long ms = parseStamp(line.substring(i + 1, e));
+                if (ms >= 0) times.add(Long.valueOf(ms));
+                i = e + 1;
+            }
+            if (times.isEmpty()) continue;
+            String word = line.substring(Math.min(i, line.length())).trim();
+            if (word.length() == 0) continue;
+            for (int k = 0; k < times.size(); k++) lrcLines.add(new LrcLine(times.get(k).longValue(), word));
+        }
+        Collections.sort(lrcLines, new Comparator<LrcLine>() {
+            @Override public int compare(LrcLine a, LrcLine b) { return a.t < b.t ? -1 : (a.t > b.t ? 1 : 0); }
+        });
+    }
+
+    private static long parseStamp(String tag) {
+        try {
+            int c = tag.indexOf(':');
+            if (c <= 0) return -1;
+            int m = Integer.parseInt(tag.substring(0, c).trim());
+            String rest = tag.substring(c + 1).trim();
+            double sec = Double.parseDouble(rest);
+            return (long) (m * 60000L + sec * 1000.0);
+        } catch (Throwable e) { return -1; }
+    }
+
+    private void renderLyrics() {
+        if (lrcBox == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        lrcBox.removeAllViews();
+        lrcCur = -1;
+        for (int i = 0; i < lrcLines.size(); i++) {
+            TextView tv = text(lrcLines.get(i).s, 17, 0xFF8A93A0);
+            tv.setPadding((int) (18 * d), (int) (9 * d), (int) (18 * d), (int) (9 * d));
+            lrcBox.addView(tv, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
+
+    /** 跟着播放进度高亮当前这句，并把它滚到中间。 */
+    private void syncLyrics(int pos) {
+        if (!lrcOn || lrcLines.isEmpty() || lrcBox == null) return;
+        int idx = -1;
+        for (int i = 0; i < lrcLines.size(); i++) {
+            if (lrcLines.get(i).t <= pos + 150) idx = i;
+            else break;
+        }
+        if (idx == lrcCur) return;
+        if (lrcCur >= 0 && lrcCur < lrcBox.getChildCount()) {
+            ((TextView) lrcBox.getChildAt(lrcCur)).setTextColor(0xFF8A93A0);
+        }
+        lrcCur = idx;
+        if (idx >= 0 && idx < lrcBox.getChildCount()) {
+            TextView tv = (TextView) lrcBox.getChildAt(idx);
+            tv.setTextColor(0xFFFF6A3D);
+            try {
+                int y = tv.getTop() - (lrcScroll.getHeight() - tv.getHeight()) / 2;
+                lrcScroll.smoothScrollTo(0, Math.max(0, y));
+            } catch (Throwable ignored) { }
+        }
     }
 
     // ---------------------------------------------------------------- 扫歌
@@ -497,6 +810,7 @@ public class LocalMusicActivity extends Activity {
             startBeat();
             publishMeta();
             syncUi();
+            if (lrcOn) loadLyrics(t);
         } catch (Throwable e) {
             Toast.makeText(this, "打开失败：" + nameOf(t.path) + "\n" + e, Toast.LENGTH_LONG).show();
         }
@@ -545,6 +859,15 @@ public class LocalMusicActivity extends Activity {
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
+            // 歌被首页卡片 / 方向盘切走了：界面和歌词都跟上
+            if (sIndex != lastTrack) {
+                lastTrack = sIndex;
+                syncUi();
+                if (lrcOn) {
+                    Track t = current();
+                    if (t != null) loadLyrics(t);
+                }
+            }
             if (sPlayer != null && !dragging) {
                 try {
                     int p = sPlayer.getCurrentPosition();
@@ -553,6 +876,7 @@ public class LocalMusicActivity extends Activity {
                     bar.setProgress(p);
                     timeNow.setText(fmt(p));
                     btnPlay.setText(sPlayer.isPlaying() ? "暂停" : "播放");
+                    syncLyrics(p);
                 } catch (Throwable ignored) { }
             }
             ui.postDelayed(this, 500);
