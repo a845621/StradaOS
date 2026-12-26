@@ -447,9 +447,8 @@ public class AmapMapView extends LiveMapView {
             if (idx < 0) idx = card.getChildCount() - 1;
             idx = Math.max(0, Math.min(idx + 1, card.getChildCount()));
             try {
-                ViewGroup.LayoutParams lp = card.generateLayoutParams(
-                        new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                card.addView(map, idx, lp);
+                // 只传 index，让父容器自己生成默认 LayoutParams（FrameLayout 默认就是 MATCH_PARENT）
+                card.addView(map, idx);
                 sInCard = true;
                 note(getContext(), "地图挂进地图卡（v1 顺序），index=" + idx);
             } catch (Throwable t) {
