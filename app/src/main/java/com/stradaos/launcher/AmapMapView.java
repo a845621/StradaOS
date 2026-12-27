@@ -551,7 +551,7 @@ public class AmapMapView extends LiveMapView {
         placeDiag();
         // v15：挂好之后立刻把"让表面站在窗口上面"这套合成方式套上去（只在第一次挂载时套，
         // 千万不能在每次 onLayout 都套一遍——套一次要重挂一次，会自己把自己转成死循环）
-        if (sZMode < 0) applyZ(1, "v15 首次挂载后");
+        if (sZMode < 0) applyZ(0, "v16 首次挂载后（v1 同款普通层）");
     }
 
     /** B：兜底——挂到 root 最上层 + 强制置顶，任何层级遮挡都盖不住它。 */
@@ -644,18 +644,102 @@ public class AmapMapView extends LiveMapView {
         if (sHealArmed) return;
         sHealArmed = true;
         scheduleHeal(1500);
-        // v15：12 秒还没有任何变化，就直接上最硬的一种合成方式（置顶 + 满卡），
-        // 屏幕上那 4 行诊断小字会写明当时是哪一种。
+        // v16：v15 的 map.txt 已经把三种合成方式（媒体层/置顶/普通层）都试过了，正方形表面 692x466、
+        // valid=true、shown=true，屏幕上依旧什么都没有 —— 那就不该再怀疑"被谁盖住"，
+        // 而要先问一句最硬的问题：**那张 Surface 里到底有没有像素**。
+        // 于是这一版不加新花招，只做取证 + 一次"重启渲染"：
+        //   +2.6s  onPause→onResume（表面已 valid 之后再启一次 GL）
+        //   +3.5s  相机微动一像素（强制重绘）
+        //   +4.5s  用 AMap.getMapScreenShot 取一张图，采 9 个点写进 map.txt
+        //   +7s    再重启渲染一次
+        //   +9s    再取一张图
+        // 有像素 = 纯合成问题，下一版直接把表面钉在最上层；没像素 = 渲染器没出帧，得换路子。
         try {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override public void run() {
-                    if (sZEscalated || sMap == null) return;
-                    sZEscalated = true;
-                    if (sZMode == 1) applyZ(2, "12 秒兜底：置顶+满卡");
-                    else diag(sCtx, "12 秒兜底：当前合成方式=" + sZMode + "，不再改动");
-                }
-            }, 12000);
+            Handler h = new Handler(Looper.getMainLooper());
+            h.postDelayed(new Runnable() { @Override public void run() { kickRender("2.6s"); } }, 2600);
+            h.postDelayed(new Runnable() { @Override public void run() { peek("4.5s"); } }, 4500);
+            h.postDelayed(new Runnable() { @Override public void run() { kickRender("7s"); } }, 7000);
+            h.postDelayed(new Runnable() { @Override public void run() { peek("9s"); } }, 9000);
         } catch (Throwable t) { t.printStackTrace(); }
+    }
+
+    /** 表面已经 valid 之后再 onPause→onResume，逼 GL 线程重新建上下文。 */
+    private static void kickRender(String why) {
+        if (sMap == null || sAmap == null) return;
+        try {
+            if (sTexture) {
+                ((com.amap.api.maps.TextureMapView) sMap).onPause();
+                ((com.amap.api.maps.TextureMapView) sMap).onResume();
+            } else {
+                ((com.amap.api.maps.MapView) sMap).onPause();
+                ((com.amap.api.maps.MapView) sMap).onResume();
+            }
+            sResumed = true;
+            diag(sCtx, "重启渲染（" + why + "）：onPause→onResume");
+        } catch (Throwable t) {
+            diag(sCtx, "重启渲染失败（" + why + "）：" + trace(t));
+        }
+    }
+
+    /** 取一张地图截图，采 9 个点写进日志 —— 这就是"表面里到底有没有像素"的直接答案。 */
+    private static void peek(final String why) {
+        if (sAmap == null) { diag(sCtx, "像素自检跳过（" + why + "）：没有 AMap"); return; }
+        try {
+            final Class<?> lc = Class.forName("com.amap.api.maps.AMap$OnMapScreenShotListener");
+            Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    AmapMapView.class.getClassLoader(), new Class<?>[]{lc},
+                    new java.lang.reflect.InvocationHandler() {
+                        public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
+                            try {
+                                if (m != null && "onMapScreenShot".equals(m.getName()) && a != null && a.length > 0
+                                        && a[0] instanceof android.graphics.Bitmap) {
+                                    int st = (a.length > 1 && a[1] instanceof Integer) ? ((Integer) a[1]).intValue() : -1;
+                                    shot((android.graphics.Bitmap) a[0], st, why);
+                                }
+                            } catch (Throwable t) { t.printStackTrace(); }
+                            return null;
+                        }
+                    });
+            java.lang.reflect.Method gm = sAmap.getClass().getMethod("getMapScreenShot", lc);
+            gm.invoke(sAmap, proxy);
+            diag(sCtx, "像素自检已发起（" + why + "）");
+        } catch (Throwable t) {
+            diag(sCtx, "像素自检发起失败（" + why + "）：" + trace(t));
+        }
+    }
+
+    private static void shot(android.graphics.Bitmap b, int st, String why) {
+        if (b == null) { diag(sCtx, "截图为空（" + why + "）status=" + st); return; }
+        try {
+            int w = b.getWidth(), h = b.getHeight();
+            int[] xs = { w / 6, w / 2, w * 5 / 6 };
+            int[] ys = { h / 6, h / 2, h * 5 / 6 };
+            StringBuilder sb = new StringBuilder();
+            int distinct = 0, last = 0;
+            for (int yi = 0; yi < ys.length; yi++) {
+                for (int xi = 0; xi < xs.length; xi++) {
+                    int c = b.getPixel(xs[xi], ys[yi]) & 0xFFFFFF;
+                    if (yi == 0 && xi == 0) last = c; else if (c != last) distinct++;
+                    sb.append(String.format("#%06X ", c));
+                }
+            }
+            diag(sCtx, "截图 " + w + "x" + h + "（" + why + "）status=" + st
+                    + " 颜色种数=" + distinct + " 9点：" + sb);
+            try {
+                File dir = sCtx == null ? null : sCtx.getExternalFilesDir(null);
+                if (dir == null && sCtx != null) dir = sCtx.getFilesDir();
+                if (dir != null) {
+                    dir.mkdirs();
+                    File f = new File(dir, "mapshot.png");
+                    FileOutputStream fo = new FileOutputStream(f);
+                    b.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, fo);
+                    fo.close();
+                    diag(sCtx, "截图已存 " + f.getName() + " " + f.length() + "B");
+                }
+            } catch (Throwable t) { diag(sCtx, "截图存盘失败 " + trace(t)); }
+        } catch (Throwable t) {
+            diag(sCtx, "采样异常 " + trace(t));
+        }
     }
 
     /**
